@@ -2126,7 +2126,7 @@ class _LotteryAssistantPageState extends State<LotteryAssistantPage>
                 SwitchListTile(
                   value: _monitoring,
                   onChanged: _importing ? null : _setMonitoring,
-                  title: const Text('定时检查抽奖活动'),
+                  title: const Text('活动监控 · 定时检查抽奖活动'),
                   subtitle: Text(
                     !_monitoring
                         ? '当前已停止'
@@ -2142,7 +2142,12 @@ class _LotteryAssistantPageState extends State<LotteryAssistantPage>
                   title: const Text('只筛选符合免费条件的活动'),
                   subtitle: const Text('仅筛选展示；自动参与由下方本次授权开关控制'),
                 ),
-                const Divider(height: 1),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(child: Column(children: [
+            const Padding(padding: EdgeInsets.all(16), child: Text('活动筛选', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
                 SwitchListTile(
                   value: _ignoreFollow,
                   onChanged: _importing || _configFileBusy || _checking || _session.busy || _followPreparing ? null : _setIgnoreFollow,
@@ -2170,6 +2175,10 @@ class _LotteryAssistantPageState extends State<LotteryAssistantPage>
                   title: const Text('忽略需要等级的活动'),
                   subtitle: const Text('默认忽略；关闭仅允许展示，身份条件仍未核验，等级数值不代表资格。保存开始撤销本次许可，成功后应用。'),
                 ),
+            ])),
+          const SizedBox(height: 12),
+          Card(child: Column(children: [
+            const Padding(padding: EdgeInsets.all(16), child: Text('本次执行授权', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
                 SwitchListTile(
                   value: _followGrant?.isCurrent() == true,
                   onChanged: _importing ? null : _setFollowAuthorization,
@@ -2224,7 +2233,10 @@ class _LotteryAssistantPageState extends State<LotteryAssistantPage>
                       for (final task in _automation.pending.take(20))
                         Text('房间 ${task.requestedRoomId} → ${task.roomId} · ${task.lottery.kind} ${task.lottery.id} · 计划 ${task.scheduledAt.toLocal().toString().substring(0, 19)}'),
                     ])),
-                const Divider(height: 1),
+            ])),
+          const SizedBox(height: 12),
+          Card(child: Column(children: [
+            const Padding(padding: EdgeInsets.all(16), child: Text('房间管理', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
                 Padding(
                   padding: const EdgeInsets.all(16),
                   child: Row(
@@ -2299,7 +2311,12 @@ class _LotteryAssistantPageState extends State<LotteryAssistantPage>
                 Text('${actionPage + 1}/$actionPages'),
                 TextButton(onPressed: actionPage + 1 >= actionPages ? null : () => setState(() => _actionPage = actionPage + 1), child: const Text('下一页')),
               ]),
-              const Divider(),
+            ]),
+          )),
+          const SizedBox(height: 12),
+          Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
               Text('参与时间设置', style: theme.textTheme.titleMedium),
               const Text('仅保存时间参数，不授权提交。保存会停止本次自动参与；0 表示不随机等待，临期仍须通过资格和身份检查。'),
               for (final entry in LotteryParticipationSettings.numericFields.entries)
@@ -2312,7 +2329,12 @@ class _LotteryAssistantPageState extends State<LotteryAssistantPage>
               if (_participationSettingsError != null) Text(_participationSettingsError!),
               FilledButton(onPressed: _importing || _configFileBusy || _checking || _session.busy ? null : _saveParticipationSettings,
                 child: const Text('保存参与时间设置并停止本次授权')),
-              const Divider(),
+            ]),
+          )),
+          const SizedBox(height: 12),
+          Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
               Text('检查与省电设置', style: theme.textTheme.titleMedium),
               const SizedBox(height: 8),
               const Text('仅控制前台活动发现。实际检查完成时间受房间数、网络和读取间隔影响；结果补查独立，手动立即检查可强制刷新。修改后点击保存才生效。'),
