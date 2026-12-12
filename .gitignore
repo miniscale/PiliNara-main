@@ -175,6 +175,9 @@ test*
 !/test/
 !/test/**
 
+# Git credential prompt artifact on Windows
+/CON
+
 # Local agent/session state and validation evidence (keep on disk)
 /.dsh/
 /.coordination/
