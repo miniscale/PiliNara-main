@@ -3,12 +3,14 @@ part of 'package:PiliPlus/pages/live_room/controller.dart';
 mixin _LiveDMStreamMixin
     on
         GetxController,
-        _LiveDMTrimMixin,
+        _LiveDataMixin,
         _LiveSCMixin,
         _LiveDMMixin,
         _LiveBlockMixin {
   LiveMessageStream? _msgStream;
   LiveMessageStream? get msgStream => _msgStream;
+  int _streamEpoch = 0;
+  bool _loadingStream = false;
 
   late final headerKey = GlobalKey<TimeBatteryMixin>();
   late final RxString title = ''.obs;
@@ -30,27 +32,29 @@ mixin _LiveDMStreamMixin
     return const SizedBox.shrink();
   });
 
-  void startLiveMsgStream() {
-    if (messages.isEmpty) {
-      prefetchDM();
-      if (showSuperChat) getSuperChatMsg();
-    }
-    if (_msgStream != null) {
+  Future<void> startLiveMsgStream() async {
+    if (isControllerClosed || _loadingStream || _msgStream?.isActive == true) {
       return;
     }
-    if (dmInfo != null) {
-      initDm(dmInfo!);
-      return;
-    }
-    LiveHttp.liveRoomGetDanmakuToken(roomId: roomId).then((res) {
-      if (res case Success(:final response)) {
-        initDm(dmInfo = response);
+    final epoch = ++_streamEpoch;
+    bool isCurrent() => epoch == _streamEpoch && !isControllerClosed;
+    _loadingStream = true;
+    try {
+      if (messages.isEmpty) prefetchDM(isCurrent);
+      if (showSuperChat && superChatMsg.isEmpty) getSuperChatMsg(isCurrent);
+      var info = dmInfo;
+      if (info == null) {
+        final res = await LiveHttp.liveRoomGetDanmakuToken(roomId: roomId);
+        if (!isCurrent()) return;
+        info = dmInfo = res.dataOrNull;
       }
-    });
+      if (info != null && info.hostList.isNotEmpty) _initDm(info);
+    } finally {
+      if (epoch == _streamEpoch) _loadingStream = false;
+    }
   }
 
-  Future<void> initDm(LiveDmInfoData info) async {
-    if (info.hostList.isEmpty) return;
+  void _initDm(LiveDmInfoData info) {
     _msgStream =
         LiveMessageStream(
             streamToken: info.token,
@@ -64,22 +68,7 @@ mixin _LiveDMStreamMixin
           ..init();
   }
 
-  void addDm(dynamic msg, [DanmakuContentItem<DanmakuExtra>? item]) {
-    _trimDm();
-
-    if (plPlayerController.showDanmaku) {
-      if (item != null && plPlayerController.enableShowLiveDanmaku.value) {
-        danmakuController?.addDanmaku(item);
-      }
-      if (autoScroll && !disableAutoScroll.value) {
-        messages.add(msg);
-        scrollToBottom();
-        return;
-      }
-    }
-
-    messages.addOnly(msg);
-  }
+  void addDm(Object msg) => messages.add(msg);
 
   @pragma('vm:notify-debugger-on-exception')
   void _danmakuListener(dynamic obj) {
@@ -133,17 +122,21 @@ mixin _LiveDMStreamMixin
                   ? UinfoMedal.lightMedal(user['medal'])
                   : null,
             ),
-            DanmakuContentItem(
-              msg,
-              color: DanmakuOptions.blockColorful
-                  ? Colors.white
-                  : DmUtils.decimalToColor(extra['color']),
-              type: DmUtils.getPosition(extra['mode']),
-              // extra['send_from_me'] is invalid
-              selfSend: isMainLogin && uid == mid,
-              extra: liveExtra,
-            ),
           );
+          if (plPlayerController.showDanmaku &&
+              plPlayerController.enableShowLiveDanmaku.value) {
+            danmakuController?.addDanmaku(
+              DanmakuContentItem(
+                msg,
+                color: DanmakuOptions.blockColorful
+                    ? Colors.white
+                    : DmUtils.decimalToColor(extra['color']),
+                type: DmUtils.getPosition(extra['mode']),
+                selfSend: isMainLogin && uid == mid,
+                extra: liveExtra,
+              ),
+            );
+          }
           break;
         case 'SUPER_CHAT_MESSAGE' when showSuperChat:
           final item = SuperChatItem.fromJson(obj['data'], roomId);
@@ -214,6 +207,8 @@ mixin _LiveDMStreamMixin
   }
 
   void stopLiveMsgStream() {
+    _streamEpoch++;
+    _loadingStream = false;
     _msgStream?.close();
     _msgStream = null;
   }

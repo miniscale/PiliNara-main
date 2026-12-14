@@ -20,9 +20,9 @@ mixin _LiveSCMixin on GetxController, _LiveDataMixin {
     super.onInit();
   }
 
-  Future<void> getSuperChatMsg() async {
+  Future<void> getSuperChatMsg(bool Function() isCurrent) async {
     final res = await LiveHttp.superChatMsg(roomId);
-    if (isClosed) return;
+    if (!isCurrent()) return;
     if (res.dataOrNull?.list case final list? when list.isNotEmpty) {
       superChatMsg.addAll(list);
     }
@@ -32,16 +32,18 @@ mixin _LiveSCMixin on GetxController, _LiveDataMixin {
     superChatMsg.removeWhere((e) => e.expired);
   }
 
+  void _disposeSuperChat() {
+    pageController?.dispose();
+    pageController = null;
+    if (showSuperChat) {
+      superChatMsg.clear();
+      if (enableFSSC) fsSC.value = null;
+    }
+  }
+
   @override
   void onClose() {
-    if (!isInPipMode.value) {
-      pageController?.dispose();
-      pageController = null;
-      if (showSuperChat) {
-        superChatMsg.clear();
-        if (enableFSSC) fsSC.value = null;
-      }
-    }
+    if (!isInPipMode.value) _disposeSuperChat();
     super.onClose();
   }
 }

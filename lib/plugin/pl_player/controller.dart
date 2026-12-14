@@ -1064,6 +1064,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     int? rotate,
   }) async {
     try {
+      _allowLiveRetry = false;
+      _cancelLiveRetry();
       _processing = true;
       _playbackResume = playbackResume;
       // 换视频/换P：结束长按及倍速锁定，恢复长按前速度。
@@ -1103,6 +1105,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       this.height = height;
       this.dataSource = dataSource;
       _autoPlay = autoplay;
+      _allowLiveRetry = isLive && autoplay;
       // 初始化数据加载状态
       dataStatus.value = DataStatus.loading;
       // 初始化全屏方向
@@ -1358,6 +1361,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   Future<void>? refreshPlayer() {
+    _cancelLiveRetry();
     if (dataSource is FileSource) {
       return null;
     }
@@ -1396,6 +1400,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   final Set<ValueChanged<PlayerStatus>> _statusListeners = {};
 
   Timer? _wakeLockTimer;
+  Timer? _liveRetryTimer;
+  bool _allowLiveRetry = false;
+
+  void _cancelLiveRetry() {
+    _liveRetryTimer?.cancel();
+    _liveRetryTimer = null;
+  }
 
   void _startWakeLockTimer() {
     _wakeLockTimer?.cancel();
@@ -1532,7 +1543,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           if (event.startsWith('tcp: ffurl_read returned ') ||
               event.startsWith("Failed to open https://") ||
               event.startsWith("Can not open external file https://")) {
-            Timer(const Duration(milliseconds: 3000), refreshPlayer);
+            if (!_allowLiveRetry) return;
+            // A single disconnect can emit several errors from the same source.
+            _liveRetryTimer ??= Timer(const Duration(seconds: 3), () {
+              _liveRetryTimer = null;
+              if (_allowLiveRetry &&
+                  isLive &&
+                  _playerCount > 0 &&
+                  identical(_videoPlayerController, player)) {
+                refreshPlayer();
+              }
+            });
           }
           return;
         }
@@ -1585,6 +1606,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 移除事件监听
   void _removeListeners() {
+    _cancelLiveRetry();
     _subscriptions?.forEach((e) => e.cancel());
     _subscriptions?.clear();
     _subscriptions = null;
@@ -1695,6 +1717,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 底层播放：申请音频焦点 + 启动播放，不含 UI 副作用
   Future<void> _rawPlay() async {
+    _allowLiveRetry = isLive;
     await _videoPlayerController?.play();
     audioSessionHandler?.setActive(true);
     playerStatus = PlayerStatus.playing;
@@ -1724,6 +1747,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    _allowLiveRetry = false;
+    _cancelLiveRetry();
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
@@ -2559,14 +2584,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     final completer = _autoAudioRestoreCompleter = Completer<bool>();
-    final subscription = player.stream.videoParams.listen((_) {
+    _autoAudioRestoreSubscription = player.stream.videoParams.listen((_) {
       if (!_isAutoAudioRestoreCurrent(restoreGeneration)) {
         _finishAutoAudioRestoreWait(false);
       } else if (_hasVideoOutput(player)) {
         _finishAutoAudioRestoreWait(true);
       }
     });
-    _autoAudioRestoreSubscription = subscription;
     _autoAudioRestoreTimer = Timer(
       const Duration(seconds: 4),
       () => _finishAutoAudioRestoreWait(false),

@@ -5,7 +5,8 @@ mixin _LiveDataMixin on GetxController {
   final isInPipMode = false.obs;
   final isUnstartedRoom = false.obs;
 
-  bool get isControllerClosed => isClosed && !isInPipMode.value;
+  bool _retired = false;
+  bool get isControllerClosed => _retired || (isClosed && !isInPipMode.value);
 
   String get heroTag;
   int? ruid;

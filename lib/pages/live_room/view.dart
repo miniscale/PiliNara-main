@@ -492,7 +492,10 @@ class _LiveRoomPageState extends State<LiveRoomPage>
         !plPlayerController.isDesktopPip) {
       liveController.fsSC.value = null;
     }
-    liveController.isFullScreen = isFullScreen;
+    if (liveController.isFullScreen != isFullScreen) {
+      liveController.isFullScreen = isFullScreen;
+      if (!isFullScreen) liveController.refreshMsgIfNeeded();
+    }
     Widget player = Obx(
       key: playerKey,
       () {
@@ -830,6 +833,11 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     // 路由 pop 时 onClose 已因 isInPipMode 跳过清理，下方 Get.delete 对已
     // 注销实例是空操作，弹幕流与计时器需在此显式关闭
     liveController.disposeAfterPip();
+    if (mounted && !liveController.isClosed) {
+      liveController.isPlaying = false;
+      if (_hasLiveRoomSource(plPlayerController)) plPlayerController.pause();
+      return;
+    }
     videoPlayerServiceHandler?.onVideoDetailDispose(heroTag);
     if (Platform.isAndroid && !plPlayerController.setSystemBrightness) {
       ScreenBrightnessPlatform.instance.resetApplicationScreenBrightness();
@@ -909,6 +917,7 @@ class _LiveRoomPageState extends State<LiveRoomPage>
   bool _reconcilePipOnResume() {
     _isEnteringPipMode = false;
     liveController.isInPipMode.value = false;
+    liveController.refreshMsgIfNeeded();
 
     if (PipOverlayService.isInPipMode) {
       PipOverlayService.stopPip(
@@ -1416,10 +1425,13 @@ class _LiveRoomPageState extends State<LiveRoomPage>
   );
 
   Widget _buildChatWidget([bool isPP = false]) {
-    Widget chat() => LiveRoomChatPanel(
-      key: chatKey,
-      isPP: isPP,
-      liveRoomController: liveController,
+    Widget chat() => NotificationListener<ScrollEndNotification>(
+      onNotification: liveController.onChatScrollEnd,
+      child: LiveRoomChatPanel(
+        key: chatKey,
+        isPP: isPP,
+        liveRoomController: liveController,
+      ),
     );
     return Padding(
       padding: .only(bottom: 12, top: isPortrait ? 12 : 0),
@@ -1428,7 +1440,10 @@ class _LiveRoomPageState extends State<LiveRoomPage>
               key: pageKey,
               controller: liveController.pageController,
               physics: tabBarScrollPhysics,
-              onPageChanged: liveController.pageIndex.call,
+              onPageChanged: (index) {
+                liveController.pageIndex.value = index;
+                if (index == 0) liveController.refreshMsgIfNeeded();
+              },
               horizontalDragGestureRecognizer:
                   CustomHorizontalDragGestureRecognizer.new,
               children: [
