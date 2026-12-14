@@ -26,10 +26,8 @@ jobs:
           channel: stable
           flutter-version-file: pubspec.yaml
 
-      - name: Add fastforge and Inno Setup
-        run: |
-          dart pub global activate fastforge
-          choco install innosetup
+      - name: Add Inno Setup
+        run: choco install innosetup
 
       - name: Add Chinese language file for Inno Setup
         run: |
@@ -43,6 +41,9 @@ jobs:
       - name: Apply Patch
         shell: pwsh
         run: lib/scripts/patch.ps1 windows
+
+      - name: Activate fastforge in the build cache
+        run: dart pub global activate fastforge
 
       - name: Build Windows
         run: |

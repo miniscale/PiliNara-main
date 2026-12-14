@@ -66,15 +66,16 @@ class _SuperChatCardState extends State<SuperChatCard> {
   }
 
   void _remove() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Timer(const Duration(seconds: 1), _onRemove);
-    });
+    // Only the standalone fullscreen card needs a delayed dismissal. Keep it
+    // cancellable if another card replaces it before the delay elapses.
+    if (widget.onRemove != null) {
+      _timer = Timer(const Duration(seconds: 1), _onRemove);
+    }
   }
 
   void _onRemove() {
-    widget
-      ..item.expired = true
-      ..onRemove?.call();
+    _timer = null;
+    widget.onRemove?.call();
   }
 
   void _callback(_) {
@@ -103,7 +104,7 @@ class _SuperChatCardState extends State<SuperChatCard> {
   }
 
   void _showMenu(Offset offset, SuperChatItem item) {
-    final flag = _timer != null;
+    final flag = _timer != null && _remains != null;
     if (flag) {
       _cancelTimer();
     }

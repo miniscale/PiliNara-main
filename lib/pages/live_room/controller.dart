@@ -19,7 +19,6 @@ import 'package:PiliPlus/models_new/live/live_info_by_user/medal.dart';
 import 'package:PiliPlus/models_new/live/live_medal_wall/uinfo_medal.dart';
 import 'package:PiliPlus/models_new/live/live_room_info_h5/data.dart';
 import 'package:PiliPlus/models_new/live/live_room_play_info/data.dart';
-import 'package:PiliPlus/models_new/live/live_room_play_info/codec.dart';
 import 'package:PiliPlus/models_new/live/live_room_play_info/stream.dart';
 import 'package:PiliPlus/models_new/live/live_superchat/item.dart';
 import 'package:PiliPlus/models_new/live/live_trace/data.dart';
@@ -27,10 +26,13 @@ import 'package:PiliPlus/pages/common/publish/publish_route.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/fans_medal/controller.dart';
 import 'package:PiliPlus/pages/live_room/live_chat_buffer.dart';
+import 'package:PiliPlus/pages/live_room/live_source_request.dart';
 import 'package:PiliPlus/pages/live_room/send_danmaku/view.dart';
+import 'package:PiliPlus/pages/live_room/superchat/superchat_buffer.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
+import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/service_locator.dart';
@@ -82,14 +84,79 @@ class LiveRoomController extends GetxController
         _LiveDMStreamMixin,
         _LiveSizeMixin,
         _LiveLikeMixin {
-  LiveRoomController(this.heroTag, {this.fromPip = false});
+  LiveRoomController(
+    this.heroTag, {
+    this.fromPip = false,
+    PlPlayerController? inheritedPlayer,
+  }) {
+    if (inheritedPlayer != null) plPlayerController = inheritedPlayer;
+  }
   @override
   final String heroTag;
   final bool fromPip;
 
   @override
   late int roomId;
-  bool isReturningFromPip = false;
+  bool _pageAttached = false;
+  bool get hasLivePage => _pageAttached && !isClosed;
+  // A popped page left its player reference with the overlay. A covered page
+  // still needs its own reference when it comes back into view.
+  PlPlayerController? get detachedPipPlayer =>
+      !_retired &&
+          !_pageAttached &&
+          isInPipMode.value &&
+          identical(plPlayerController, PlPlayerController.instance)
+      ? plPlayerController
+      : null;
+  PlayOwner get playOwner => (tag: heroTag, type: null);
+  bool get ownsPlayback =>
+      !isControllerClosed &&
+      PlPlayerController.playOwner == playOwner &&
+      identical(plPlayerController, PlPlayerController.instance);
+  late final _sources = LiveSourceRequests(() => ownsPlayback);
+
+  void attachPage() {
+    _pageAttached = true;
+    claimPlayback();
+  }
+
+  void claimPlayback() {
+    if (isControllerClosed) return;
+    if (!identical(plPlayerController, PlPlayerController.instance)) {
+      plPlayerController = PlPlayerController.getInstance(isLive: true);
+    }
+    plPlayerController.onNeedsPlayerInit = queryLiveUrl;
+    PlPlayerController.setPlayCallBack(
+      plPlayerController.play,
+      playOwner: playOwner,
+    );
+    plPlayerController.adoptLiveSource(roomId);
+  }
+
+  void releasePlayback() {
+    _sources.invalidate();
+    _stopSizeSub();
+    if (plPlayerController.onNeedsPlayerInit == queryLiveUrl) {
+      plPlayerController.onNeedsPlayerInit = null;
+    }
+    if (PlPlayerController.playOwner == playOwner) {
+      PlPlayerController.setPlayCallBack(null);
+    }
+  }
+
+  void detachPage() {
+    _pageAttached = false;
+    onRequestInAppPip = null;
+    if (!isInPipMode.value) releasePlayback();
+  }
+
+  bool get hasLiveSource =>
+      identical(plPlayerController, PlPlayerController.instance) &&
+      plPlayerController.videoPlayerController != null &&
+      plPlayerController.isLive &&
+      plPlayerController.roomId == roomId &&
+      plPlayerController.cid == null &&
+      plPlayerController.dataStatus.value == DataStatus.loaded;
   int? liveStatus;
   @override
   late PlPlayerController plPlayerController = PlPlayerController.getInstance(
@@ -102,7 +169,8 @@ class LiveRoomController extends GetxController
 
   /// 直播页能否被 pop：页面 popScope 的 canPop 与三点菜单小窗入口共用
   bool get canPopPage =>
-      !plPlayerController.isFullScreen.value && !plPlayerController.isDesktopPip;
+      !plPlayerController.isFullScreen.value &&
+      !plPlayerController.isDesktopPip;
 
   void startService({bool startDM = true}) {
     _startLiveTimeTimer();
@@ -119,12 +187,13 @@ class LiveRoomController extends GetxController
   /// 退休小窗保活的旧直播 controller：清理定时器、弹幕流、点赞防抖与粉丝牌 controller
   void disposeAfterPip() {
     if (_retired) return;
+    releasePlayback();
     isInPipMode.value = false;
     stopService();
     _stopLiveLikeTimer();
     // didPushNext also enters PiP. A still-mounted room reuses its controllers
     // when the covering page pops, even if another player took over the PiP.
-    if (!isClosed && onRequestInAppPip != null) return;
+    if (hasLivePage) return;
     _retired = true;
     _disposeChat();
     _disposeSuperChat();
@@ -135,7 +204,6 @@ class LiveRoomController extends GetxController
   @override
   void onInit() {
     super.onInit();
-    plPlayerController.onNeedsPlayerInit = queryLiveUrl;
 
     // 从参数中提取 roomId（支持 int 或 Map 格式）
     final args = Get.arguments;
@@ -145,81 +213,85 @@ class LiveRoomController extends GetxController
       roomId = args as int;
     }
 
-    // 直接透传构造函数传入的 fromPip 标志，因为它在 view.dart 中已经经过了校验
-    isReturningFromPip = fromPip;
-
-    final Future<void> urlFuture;
-    if (isReturningFromPip) {
+    attachPage();
+    final reuseSource = fromPip && hasLiveSource;
+    if (reuseSource) {
       isPortrait.value = plPlayerController.isVertical;
       isLoaded.value = true;
-      // 播放器无需重建，但 stream/ruid/liveTime 等元数据随旧 controller 丢失，
-      // 必须重新拉取；playerInit 会因 isReturningFromPip 跳过数据源初始化
-      urlFuture = queryLiveUrl();
-    } else {
-      urlFuture = queryLiveUrl(autoFullScreenFlag: true);
     }
-    Future.wait([urlFuture, queryLiveInfoH5()]).whenComplete(
-      _initLiveTraceIfNeeded,
-    );
+    // 仅本次请求可以沿用小窗播放源。失败、被覆盖或主动刷新都不会继承。
+    Future.wait([
+      _queryLiveUrl(reuseSource: reuseSource, autoFullScreenFlag: !fromPip),
+      queryLiveInfoH5(),
+    ]).then((_) {
+      if (ownsPlayback && ruid != null) _initLiveTraceIfNeeded();
+    });
     if (heartbeat.isLogin && !Pref.historyPause) {
       VideoHttp.roomEntryAction(roomId: roomId);
     }
   }
 
-  Future<void>? playerInit({
-    bool autoplay = true,
-    bool autoFullScreenFlag = false,
-  }) {
-    if (videoUrl == null) {
-      return null;
-    }
-    // 如果是从小窗返回，播放器已在播放，跳过初始化
-    if (isReturningFromPip) {
-      return null;
-    }
-
-    // 当前引用已失效时，重新取得单例并持有一次引用。
-    if (!identical(plPlayerController, PlPlayerController.instance)) {
-      plPlayerController = PlPlayerController.getInstance(isLive: true);
-    }
-
-    // 确保播放器处于直播模式
-    plPlayerController.isLive = true;
-
-    return plPlayerController
-        .setDataSource(
-          NetworkSource(videoSource: videoUrl!, audioSource: null),
-          isLive: true,
-          autoplay: autoplay,
-          isVertical: isPortrait.value,
-          autoFullScreenFlag: autoFullScreenFlag,
-          roomId: roomId,
-        )
-        .then((_) async {
-          if (!autoplay) {
-            return;
-          }
-          final isActuallyPlaying =
-              plPlayerController.videoPlayerController?.state.playing == true;
-          if (!isActuallyPlaying) {
-            await plPlayerController.play();
-          }
-        });
+  Future<void> restorePlayback({required bool autoplay}) {
+    final url = videoUrl;
+    if (url == null) return _queryLiveUrl(autoplay: autoplay);
+    return _sources.run((isCurrent) async {
+      if (await _openSource(url, isCurrent, autoplay: autoplay) &&
+          isCurrent()) {
+        _startSizeSub();
+        isLoaded.value = true;
+      }
+    });
   }
 
-  Future<void> queryLiveUrl({bool autoFullScreenFlag = false}) async {
-    currentQn.value ??= .fromCode(
-      await ConnectivityUtils.isWiFi
-          ? Pref.liveQuality
-          : Pref.liveQualityCellular,
+  Future<bool> _openSource(
+    String url,
+    bool Function() isCurrent, {
+    required bool autoplay,
+    bool? portrait,
+    bool autoFullScreenFlag = false,
+  }) async {
+    if (!isCurrent()) return false;
+    _stopSizeSub();
+    var initialized = false;
+    await plPlayerController.setDataSource(
+      NetworkSource(videoSource: url, audioSource: null),
+      isLive: true,
+      autoplay: autoplay,
+      isVertical: portrait ?? isPortrait.value,
+      autoFullScreenFlag: autoFullScreenFlag,
+      roomId: roomId,
+      isSourceCurrent: isCurrent,
+      onInit: () => initialized = true,
     );
-    if (isControllerClosed) return;
+    if (!isCurrent()) return false;
+    if (initialized && hasLiveSource) return true;
+    isLoaded.value = false;
+    _showDialog('直播播放失败，请重试');
+    return false;
+  }
+
+  Future<void> queryLiveUrl() => _queryLiveUrl();
+
+  Future<void> _queryLiveUrl({
+    LiveQuality? quality,
+    bool reuseSource = false,
+    bool autoFullScreenFlag = false,
+    bool autoplay = true,
+  }) => _sources.run((isCurrent) async {
+    final qn =
+        quality?.code ??
+        currentQn.value?.code ??
+        ((PlatformUtils.isMobile || Platform.isLinux) &&
+                !await ConnectivityUtils.isWiFi
+            ? Pref.liveQualityCellular
+            : Pref.liveQuality);
+    if (!isCurrent()) return;
     final res = await LiveHttp.liveRoomInfo(
       roomId: roomId,
-      qn: currentQn.value!.code,
+      qn: qn,
       onlyAudio: plPlayerController.onlyPlayAudio.value,
     );
-    if (isControllerClosed) return;
+    if (!isCurrent()) return;
     if (res case Success(:final response)) {
       if (response.liveStatus != 1) {
         if (response.liveStatus == 0 || response.liveStatus == 2) {
@@ -229,8 +301,9 @@ class LiveRoomController extends GetxController
         }
         return;
       }
-      final playurl = response.playurlInfo?.playurl;
-      if (playurl == null) {
+      final streams = response.playurlInfo?.playurl?.stream;
+      final choice = streams?.selectStream(Pref.liveStream, liveUrlIndex);
+      if (streams == null || choice == null) {
         _showDialog('无法获取播放地址');
         return;
       }
@@ -243,31 +316,27 @@ class LiveRoomController extends GetxController
         this.roomId = roomId;
       }
 
-      // live time
+      final firstLoad = !isLoaded.value;
+      final applied = await _applyStream(
+        streams,
+        choice,
+        isCurrent,
+        reuseSource: reuseSource && hasLiveSource,
+        portrait: response.isPortrait ?? false,
+        autoplay: autoplay,
+        autoFullScreenFlag: autoFullScreenFlag,
+      );
+      if (!applied || !isCurrent()) return;
+      liveStatus = response.liveStatus;
       liveTime.value = response.liveTime;
       _startLiveTimeTimer();
-      isPortrait.value = response.isPortrait ?? false;
-      stream = playurl.stream;
-      _initStreamIndex();
-      await Future.wait([
-        ?initLiveUrl(
-          streamIndex: streamIndex,
-          formatIndex: formatIndex,
-          codecIndex: codecIndex,
-          liveUrlIndex: liveUrlIndex,
-        ),
-        if (!isLoaded.value && isMainLogin) _fetchBlockRules(),
-      ]);
-
-      // 置于 initLiveUrl 之后：恢复场景的首次拉取靠该标志让 playerInit 跳过
-      // 数据源重建，完成后清零，切换路线/画质才会真正重建数据源
-      isReturningFromPip = false;
       isUnstartedRoom.value = false;
       isLoaded.value = true;
+      if (firstLoad && isMainLogin) await _fetchBlockRules();
     } else {
       _showDialog(res.toString());
     }
-  }
+  });
 
   // live_status == 2 是 B 站侧的「轮播中」（轮播 UP 的投稿），同样没有 playurl_info；
   // 本应用不解析轮播视频，只拿它当未开播聊天室，仅在文案上区分。
@@ -297,55 +366,73 @@ class LiveRoomController extends GetxController
   int codecIndex = 0;
   int liveUrlIndex = 0;
 
-  void _initStreamIndex() {
-    final pref = Pref.liveStream;
-    if (pref != null) {
-      try {
-        final String protocolName = pref[0];
-        final String formatName = pref[1];
-        final String codecName = pref[2];
-        for (var (i, s) in stream!.indexed) {
-          if (s.protocolName == protocolName) {
-            streamIndex = i;
-            for (var (j, f) in s.format.indexed) {
-              if (f.formatName == formatName) {
-                formatIndex = j;
-                for (var (k, c) in f.codec.indexed) {
-                  if (c.codecName == codecName) {
-                    codecIndex = k;
-                    return;
-                  }
-                }
-              }
-            }
-          }
-        }
-      } catch (_) {}
-    }
-  }
-
-  Future<void>? initLiveUrl({
+  Future<void> initLiveUrl({
     int streamIndex = 0,
     int formatIndex = 0,
     int codecIndex = 0,
     int liveUrlIndex = 0,
-  }) {
-    this.streamIndex = streamIndex;
-    this.formatIndex = formatIndex;
-    this.codecIndex = codecIndex;
-    this.liveUrlIndex = liveUrlIndex;
+  }) => _sources.run((isCurrent) async {
+    final streams = stream;
+    if (streams == null) return;
+    final choice = (
+      stream: streamIndex,
+      format: formatIndex,
+      codec: codecIndex,
+      url: liveUrlIndex,
+    );
+    if (!await _applyStream(streams, choice, isCurrent) || !isCurrent()) return;
+    final selected = streams[streamIndex];
+    final format = selected.format[formatIndex];
+    final names = [
+      selected.protocolName,
+      format.formatName,
+      format.codec[codecIndex].codecName,
+    ];
+    if (!names.contains(null)) {
+      GStorage.setting.put(
+        SettingBoxKey.liveStream,
+        names.cast<String>().toList(),
+      );
+    }
+  });
 
-    final CodecItem item = stream!
-        .getOrFirst(streamIndex)
-        .format
-        .getOrFirst(formatIndex)
-        .codec
-        .getOrFirst(codecIndex);
+  Future<bool> _applyStream(
+    List<Stream> streams,
+    LiveStreamChoice choice,
+    bool Function() isCurrent, {
+    bool reuseSource = false,
+    bool autoplay = true,
+    bool autoFullScreenFlag = false,
+    bool? portrait,
+  }) async {
+    final item = streams.codecAt(choice);
+    if (item == null) {
+      _showDialog('无法获取播放地址');
+      return false;
+    }
+    final url = VideoUtils.getLiveCdnUrl(item, index: choice.url);
+    if (!reuseSource &&
+        !await _openSource(
+          url,
+          isCurrent,
+          autoplay: autoplay,
+          portrait: portrait,
+          autoFullScreenFlag: autoFullScreenFlag,
+        )) {
+      return false;
+    }
+    if (!isCurrent()) return false;
+    stream = streams;
+    streamIndex = choice.stream;
+    formatIndex = choice.format;
+    codecIndex = choice.codec;
+    liveUrlIndex = choice.url;
+    videoUrl = url;
     acceptQnList = item.acceptQn;
-    // 以服务端返回的码率为准
     currentQn.value = item.currentQn;
-    videoUrl = VideoUtils.getLiveCdnUrl(item, index: liveUrlIndex);
-    return playerInit()?.whenComplete(_startSizeSub);
+    if (!reuseSource && portrait != null) isPortrait.value = portrait;
+    _startSizeSub();
+    return true;
   }
 
   // 直播投屏时，优先选择 HLS 协议的播放地址，且不使用 AV1 编码
@@ -426,11 +513,18 @@ class LiveRoomController extends GetxController
 
   Future<void> queryLiveInfoH5() async {
     final res = await LiveHttp.liveRoomInfoH5(roomId: roomId);
+    if (isControllerClosed) return;
     if (res case Success(:final response)) {
       roomInfoH5.value = response;
       title.value = response.roomInfo?.title ?? '';
       watchedShow.value = response.watchedShow?.textLarge;
-      videoPlayerServiceHandler?.onVideoDetailChange(response, roomId, heroTag);
+      if (ownsPlayback) {
+        videoPlayerServiceHandler?.onVideoDetailChange(
+          response,
+          roomId,
+          heroTag,
+        );
+      }
     } else {
       res.toast();
     }
@@ -454,11 +548,23 @@ class LiveRoomController extends GetxController
   }
 
   void _showDialog(String title) {
+    if (isInPipMode.value || !hasLivePage) {
+      SmartDialog.showToast(title);
+      return;
+    }
     showDialog(
       context: Get.context!,
       builder: (_) => AlertDialog(
         title: Text(title),
         actions: [
+          if (!isLoaded.value)
+            TextButton(
+              onPressed: () {
+                Get.back();
+                queryLiveUrl();
+              },
+              child: const Text('重试'),
+            ),
           TextButton(
             onPressed: Get.back,
             child: Text(
@@ -484,8 +590,8 @@ class LiveRoomController extends GetxController
 
   @override
   void onClose() {
-    plPlayerController.onNeedsPlayerInit = null;
     if (!isInPipMode.value) {
+      releasePlayback();
       stopService();
     }
     super.onClose();
@@ -493,11 +599,10 @@ class LiveRoomController extends GetxController
 
   // 修改画质
   Future<void>? changeQn(LiveQuality qn) {
-    if (currentQn.value == qn) {
+    if (currentQn.value == qn && hasLiveSource) {
       return null;
     }
-    currentQn.value = qn;
-    return queryLiveUrl();
+    return _queryLiveUrl(quality: qn);
   }
 
   void toastNotLogin() {

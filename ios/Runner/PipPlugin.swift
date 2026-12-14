@@ -81,6 +81,7 @@ final class PipPlugin: NSObject, FlutterPlugin {
       session.update(args)
       if args["autoEnter"] as? Bool == true {
         session.autoEnter = true
+        session.frameAvailable(force: true)
       } else {
         session.start()
       }
@@ -117,6 +118,7 @@ final class PipPlugin: NSObject, FlutterPlugin {
 private final class PipSession: NSObject {
   /// Upper bound of the longest side of the frames sent to PiP.
   private static let maxDimension = 1920.0
+  private static let idleMaxDimension = 480.0
   /// Frame interval used while armed for auto-enter but not yet in PiP.
   private static let idleFrameInterval = 0.25
 
@@ -141,12 +143,16 @@ private final class PipSession: NSObject {
   private var isLive = false
   private var speed = 1.0
   private var duration = CMTime.zero
-  private var pendingStart = false
+  private var pendingStart: UUID?
+  private var invalidated = false
   private var stopRequested = false
   private var restoring = false
   /// Whether to leave the app once PiP has started, see `start()`.
   private var backgroundOnStart = false
   private var frameInFlight = false
+  private var refreshPending = false
+  /// Size of the PiP window in pixels, zero until known.
+  private var renderSize = CGSize.zero
   private var lastFrameTime: CFTimeInterval = 0
   /// Whether a frame has been enqueued, PiP shows a black window otherwise.
   private var hasFrame = false
@@ -161,8 +167,6 @@ private final class PipSession: NSObject {
   private var pool: CVPixelBufferPool?
   private var poolSize = CGSize.zero
   private var formatDescription: CMVideoFormatDescription?
-  /// Size of the PiP window in pixels, zero until known.
-  private var renderSize = CGSize.zero
 
   init(textureId: Int64, sendEvent: @escaping (String, Any?) -> Void) {
     let sourceView = SampleBufferView()
@@ -245,7 +249,6 @@ private final class PipSession: NSObject {
       width: size.width,
       height: size.height
     )
-    frameAvailable(force: true)
   }
 
   func update(_ args: [String: Any]) {
@@ -270,25 +273,43 @@ private final class PipSession: NSObject {
   /// Enters PiP and then leaves the app, so that the video only plays in the
   /// PiP window, as on Android where the whole activity becomes the window.
   func start() {
-    guard !controller.isPictureInPictureActive else { return }
-    pendingStart = true
+    guard !invalidated, !isActive, !controller.isPictureInPictureActive else { return }
+    // Once handed to AVKit, wait for its delegate instead of starting twice.
+    guard !backgroundOnStart || pendingStart != nil else { return }
+    let request = UUID()
+    pendingStart = request
     backgroundOnStart = true
+    frameAvailable(force: true)
     startIfPending()
+    guard pendingStart == request else { return }
     // Give up if PiP doesn't become possible shortly, so a stale request
     // doesn't start PiP unexpectedly later.
     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-      guard let self, self.pendingStart else { return }
-      self.pendingStart = false
-      self.backgroundOnStart = false
+      guard let self, self.pendingStart == request else { return }
+      self.finishStartOrPlayback()
       self.sendEvent("onStateChanged", ["active": false, "error": "PiP is not possible"])
-      self.onStop?()
     }
   }
 
   private func startIfPending() {
-    guard pendingStart, hasFrame, controller.isPictureInPicturePossible else { return }
-    pendingStart = false
+    guard pendingStart != nil, hasFrame, controller.isPictureInPicturePossible else { return }
+    pendingStart = nil
     controller.startPictureInPicture()
+  }
+
+  private func finishStartOrPlayback() {
+    pendingStart = nil
+    backgroundOnStart = false
+    isActive = false
+    renderSize = .zero
+    if autoEnter {
+      frameAvailable(force: true)
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.invalidated, !self.isActive, !self.backgroundOnStart else { return }
+        self.onStop?()
+      }
+    }
   }
 
   private func updateAutoEnter() {
@@ -297,7 +318,9 @@ private final class PipSession: NSObject {
   }
 
   func invalidate() {
-    pendingStart = false
+    invalidated = true
+    pendingStart = nil
+    backgroundOnStart = false
     possibleObservation?.invalidate()
     observers.forEach(NotificationCenter.default.removeObserver)
     controller.delegate = nil
@@ -317,27 +340,40 @@ private final class PipSession: NSObject {
 
   /// Must be called on the main thread.
   func frameAvailable(force: Bool = false) {
-    guard !frameInFlight, let texture = TextureTracker.texture(for: textureId) else {
+    guard !invalidated else { return }
+    if frameInFlight {
+      // A paused texture may never signal another frame after a mode/size change.
+      if force { refreshPending = true }
       return
     }
+    let idle = autoEnter && !isActive && !backgroundOnStart
     let now = CACurrentMediaTime()
     if !force && !isActive && now - lastFrameTime < Self.idleFrameInterval {
       return
     }
-    guard let source = texture.copyPixelBuffer()?.takeRetainedValue() else { return }
+    guard let texture = TextureTracker.texture(for: textureId),
+      let source = texture.copyPixelBuffer()?.takeRetainedValue()
+    else { return }
     lastFrameTime = now
     frameInFlight = true
+    let limit = idle ? Self.idleMaxDimension : Self.maxDimension
+    let size = renderSize
     // The source buffer is reused by mpv a few frames later, so it is copied
     // (and downscaled if needed) instead of being handed to the layer as is.
     frameQueue.async { [weak self] in
       guard let self else { return }
-      var enqueued = false
-      if let copy = self.copy(source), let sampleBuffer = self.makeSampleBuffer(copy) {
-        enqueued = self.enqueue(sampleBuffer)
-      }
+      let sample = self.copy(source, limit: limit, renderSize: size).flatMap(self.makeSampleBuffer)
       DispatchQueue.main.async {
+        guard !self.invalidated else { return }
         self.frameInFlight = false
-        if enqueued && !self.hasFrame {
+        // Check for superseded work on the same queue as PiP transitions.
+        if self.refreshPending {
+          self.refreshPending = false
+          self.frameAvailable(force: true)
+          return
+        }
+        guard let sample, self.enqueue(sample) else { return }
+        if !self.hasFrame {
           self.hasFrame = true
           self.updateAutoEnter()
           self.startIfPending()
@@ -346,11 +382,11 @@ private final class PipSession: NSObject {
     }
   }
 
-  private func copy(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+  private func copy(_ source: CVPixelBuffer, limit: Double, renderSize: CGSize) -> CVPixelBuffer? {
     let sourceWidth = Double(CVPixelBufferGetWidth(source))
     let sourceHeight = Double(CVPixelBufferGetHeight(source))
     guard sourceWidth > 0, sourceHeight > 0 else { return nil }
-    var scale = min(1, Self.maxDimension / max(sourceWidth, sourceHeight))
+    var scale = min(1, limit / max(sourceWidth, sourceHeight))
     if renderSize.width > 0 && renderSize.height > 0 {
       // No need for more pixels than the PiP window has.
       scale = min(
@@ -359,8 +395,8 @@ private final class PipSession: NSObject {
       )
     }
     let size = CGSize(
-      width: (sourceWidth * scale).rounded(),
-      height: (sourceHeight * scale).rounded()
+      width: max(1, (sourceWidth * scale).rounded()),
+      height: max(1, (sourceHeight * scale).rounded())
     )
 
     if pool == nil || poolSize != size {
@@ -479,6 +515,8 @@ extension PipSession: AVPictureInPictureControllerDelegate {
   func pictureInPictureControllerWillStartPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
   ) {
+    guard !invalidated else { return }
+    pendingStart = nil
     isActive = true
     stopRequested = false
     restoring = false
@@ -489,6 +527,8 @@ extension PipSession: AVPictureInPictureControllerDelegate {
   func pictureInPictureControllerDidStartPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
   ) {
+    guard !invalidated else { return }
+    pendingStart = nil
     if backgroundOnStart {
       backgroundOnStart = false
       Self.moveToBackground()
@@ -499,10 +539,9 @@ extension PipSession: AVPictureInPictureControllerDelegate {
     _ pictureInPictureController: AVPictureInPictureController,
     failedToStartPictureInPictureWithError error: Error
   ) {
-    isActive = false
-    backgroundOnStart = false
+    guard !invalidated else { return }
+    finishStartOrPlayback()
     sendEvent("onStateChanged", ["active": false, "error": error.localizedDescription])
-    DispatchQueue.main.async { [weak self] in self?.onStop?() }
   }
 
   func pictureInPictureController(
@@ -517,13 +556,13 @@ extension PipSession: AVPictureInPictureControllerDelegate {
   func pictureInPictureControllerDidStopPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
   ) {
-    isActive = false
+    guard !invalidated else { return }
+    finishStartOrPlayback()
     // Neither restored nor stopped by the app: closed from the PiP window.
     let closed = !restoring && !stopRequested
     stopRequested = false
     restoring = false
     sendEvent("onStateChanged", ["active": false, "closed": closed])
-    DispatchQueue.main.async { [weak self] in self?.onStop?() }
   }
 }
 
@@ -564,10 +603,9 @@ extension PipSession: AVPictureInPictureSampleBufferPlaybackDelegate {
       width: Double(newRenderSize.width) * scale,
       height: Double(newRenderSize.height) * scale
     )
-    frameQueue.async { [weak self] in
-      self?.renderSize = size
-      DispatchQueue.main.async { self?.frameAvailable(force: true) }
-    }
+    guard !invalidated, renderSize != size else { return }
+    renderSize = size
+    frameAvailable(force: true)
   }
 
   func pictureInPictureController(

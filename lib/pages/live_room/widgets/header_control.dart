@@ -17,8 +17,6 @@ import 'package:PiliPlus/services/shutdown_timer_service.dart'
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
-import 'package:PiliPlus/utils/storage.dart';
-import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
@@ -203,7 +201,8 @@ class _LiveHeaderControlState extends State<LiveHeaderControl>
               onTap: () {
                 plPlayerController.onlyPlayAudio.toggle();
                 plPlayerController.markManualOnlyPlayAudio(
-                    plPlayerController.onlyPlayAudio.value);
+                  plPlayerController.onlyPlayAudio.value,
+                );
                 widget.onPlayAudio();
               },
               icon: plPlayerController.onlyPlayAudio.value
@@ -488,14 +487,6 @@ class _LiveHeaderControlState extends State<LiveHeaderControl>
                                               formatIndex: fi,
                                               codecIndex: ci,
                                               liveUrlIndex: ui,
-                                            );
-                                            GStorage.setting.put(
-                                              SettingBoxKey.liveStream,
-                                              [
-                                                stream.protocolName!,
-                                                format.formatName!,
-                                                codec.codecName!,
-                                              ],
                                             );
                                           },
                                   );

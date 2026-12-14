@@ -1,13 +1,14 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:PiliPlus/http/init.dart';
-import 'package:PiliPlus/services/logger.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
+import 'package:brotli/brotli.dart';
+import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+
+part 'live_packet_queue.dart';
 
 class PackageHeader {
   final int protocolVer;
@@ -48,14 +49,12 @@ class PackageHeaderRes extends PackageHeader {
   final int headerSize;
 
   static PackageHeaderRes? fromBytesData(Uint8List data) {
-    if (data.length < 10) {
-      logger.w('数据不足以解析PackageHeader');
-      return null;
-    }
+    if (data.length < 16) return null;
     final byteData = ByteData.sublistView(data);
 
     final totalSize = byteData.getUint32(0, Endian.big);
     final headerSize = byteData.getUint16(4, Endian.big);
+    if (totalSize < 16 || totalSize > data.length) return null;
     final protocolVer = byteData.getUint16(6, Endian.big);
     final operationCode = byteData.getUint32(8, Endian.big);
     final seq = byteData.getUint32(12, Endian.big);
@@ -141,28 +140,69 @@ class HeartbeatPackage extends AbstractPackage<dynamic> {
   }
 }
 
+enum LiveStreamStatus { reconnecting, failed }
+
+enum _Failure {
+  address,
+  timeout,
+  network,
+  handshake,
+  authentication,
+  disconnected,
+  heartbeat,
+  header,
+  compression,
+  protocol,
+  json,
+  listener,
+}
+
 class LiveMessageStream {
-  String streamToken;
-  int roomId, uid;
-  List<String> servers;
-  final List<void Function(dynamic obj)> _eventListeners = [];
   LiveMessageStream({
     required this.streamToken,
     required this.roomId,
     required this.uid,
     required this.servers,
+    this.onStatus,
+    this.onDiagnostic,
+    this.connect = _connect,
   });
 
-  static final _zlib = ZLibDecoder();
-
+  final String streamToken;
+  final int roomId, uid;
+  final List<String> servers;
+  final void Function(LiveStreamStatus)? onStatus;
+  final void Function(String)? onDiagnostic;
+  final WebSocketChannel Function(Uri, HttpClient) connect;
+  static const connectTimeout = Duration(seconds: 8);
+  static const _retrySeconds = [1, 2, 4];
+  final _eventListeners = <void Function(dynamic)>[];
+  final _failures = <_Failure, int>{};
+  late final _packets = _LivePacketQueue(
+    _dispatch,
+    _record,
+    () => _socketSubscription,
+  );
+  int _attempt = 0;
+  int _retries = 0;
   bool _active = true;
   bool get isActive => _active;
+  HttpClient? _client;
   WebSocketChannel? _channel;
   StreamSubscription? _socketSubscription;
-  Timer? _timer;
-  static const String logTag = "LiveStreamService";
+  Completer<void>? _opening;
+  Timer? _deadline;
+  Timer? _heartbeat;
+  Timer? _retry;
+  Future<void>? _initializing;
 
-  Future<void> init() async {
+  static WebSocketChannel _connect(Uri uri, HttpClient client) =>
+      IOWebSocketChannel.connect(uri, customClient: client);
+
+  Future<void> init() => _initializing ??= _open();
+
+  Future<void> _open() async {
+    if (!_active) return;
     final authPackage = AuthPackage(
       header: const PackageHeader(
         protocolVer: 1,
@@ -179,150 +219,163 @@ class LiveMessageStream {
       ),
     );
 
-    // final marshaledData = authPackage.marshal();
-    // logger.d(marshaledData);
-    try {
-      Future<WebSocketChannel> getSocket() async {
-        for (final server in servers) {
-          if (!_active) break;
-          try {
-            final channel = WebSocketChannel.connect(Uri.parse(server));
-            await channel.ready;
-            return channel;
-          } catch (_) {}
-        }
-        throw Exception("all servers connect failed");
-      }
-
-      _channel = await getSocket();
-      if (!_active) {
-        if (kDebugMode) logger.i("$logTag init inactive $hashCode");
-        close();
-        return;
-      }
-      // logger
-      //   ..d('$logTag ===> TCP连接建立')
-      //   ..d('$logTag ===> 发送认证包');
-      _socketSubscription = _channel?.stream.listen(
-        onData,
-        onDone: close,
-        onError: (_) => close(),
-      );
-      _channel?.sink.add(authPackage.marshal());
-    } catch (e) {
+    // Start after the last candidate if it upgraded but then stopped responding.
+    for (var index = 0; index < servers.length; index++) {
       if (!_active) return;
-      close();
-      SmartDialog.showToast("弹幕地址链接失败: $e");
+      final server = servers[_attempt % servers.length];
+      _attempt++;
+      try {
+        final uri = Uri.parse(server);
+        // Closing a channel's sink alone may wait for the HTTP upgrade.
+        final client = _client = HttpClient()
+          ..connectionTimeout = connectTimeout;
+        final channel = _channel = connect(uri, client);
+        final opening = _opening = Completer<void>();
+        _deadline = Timer(connectTimeout, () {
+          if (!opening.isCompleted) {
+            opening.completeError(TimeoutException('ready'));
+          }
+        });
+        channel.ready.then(
+          (_) {
+            if (!opening.isCompleted) opening.complete();
+          },
+          onError: (Object error) {
+            if (!opening.isCompleted) opening.completeError(error);
+          },
+        );
+        await opening.future;
+        if (!_active) return;
+        _opening = null;
+        _deadline?.cancel();
+        _socketSubscription = channel.stream.listen(
+          (data) {
+            if (identical(_channel, channel)) onData(data);
+          },
+          onDone: () => _lost(channel, _Failure.disconnected),
+          onError: (Object _) => _lost(channel, _Failure.disconnected),
+        );
+        _deadline = Timer(
+          connectTimeout,
+          () => _lost(channel, _Failure.authentication),
+        );
+        channel.sink.add(authPackage.marshal());
+        return;
+      } catch (error) {
+        if (!_active) return;
+        _release();
+        final cause = error is WebSocketChannelException ? error.inner : error;
+        _record(switch (cause) {
+          TimeoutException() => _Failure.timeout,
+          SocketException() => _Failure.network,
+          FormatException() || ArgumentError() => _Failure.address,
+          _ => _Failure.handshake,
+        });
+      }
+    }
+    if (servers.isEmpty) _record(_Failure.address);
+    _recover();
+  }
+
+  void _record(_Failure failure) {
+    final count = _failures.update(failure, (n) => n + 1, ifAbsent: () => 1);
+    // Log exponentially less often for repeated failures, never payloads or URLs.
+    if ((count & (count - 1)) == 0) {
+      onDiagnostic?.call('attempt=$_attempt ${failure.name}=$count');
     }
   }
 
-  @pragma('vm:notify-debugger-on-exception')
-  void _processingData(Uint8List data) {
-    try {
-      final subHeader = PackageHeaderRes.fromBytesData(data);
-      if (subHeader != null) {
-        if (_eventListeners.isNotEmpty) {
-          final msgBody = jsonDecode(
-            utf8.decode(
-              Uint8List.sublistView(
-                data,
-                subHeader.headerSize,
-                subHeader.totalSize,
-              ),
-            ),
-          );
-          for (final f in _eventListeners) {
-            f(msgBody);
-          }
-        }
-        if (subHeader.totalSize < data.length) {
-          _processingData(Uint8List.sublistView(data, subHeader.totalSize));
-        }
-      }
-    } catch (_) {}
+  void _lost(WebSocketChannel channel, _Failure reason) {
+    if (!_active || !identical(channel, _channel)) return;
+    _release();
+    _record(reason);
+    _recover();
   }
 
-  Future<void> _heartBeat() async {
-    if (!_active) {
-      if (kDebugMode) logger.i("$logTag init heartBeat inactive $hashCode");
+  void _recover() {
+    if (!_active) return;
+    if (_retries >= _retrySeconds.length || servers.isEmpty) {
       close();
+      onDiagnostic?.call('attempts=$_attempt failures=$_failures');
+      onStatus?.call(.failed);
       return;
     }
-    if (kDebugMode) logger.i("$logTag 直播间信息流认证成功 $hashCode");
-    int heartBeatCount = 1;
-    _timer ??= Timer.periodic(const Duration(seconds: 30), (timer) {
-      if (!_active) {
-        if (kDebugMode) logger.i("$logTag heartBeat inactive $hashCode");
-        timer.cancel();
-        close();
-        return;
-      }
-      if (kDebugMode) logger.i("$logTag heartBeat $hashCode");
+    _retry = Timer(Duration(seconds: _retrySeconds[_retries++]), _open);
+    if (_retries == 1) onStatus?.call(.reconnecting);
+  }
+
+  void _startHeartbeat(WebSocketChannel channel) {
+    _deadline?.cancel();
+    _heartbeat ??= Timer.periodic(const Duration(seconds: 30), (timer) {
       final package = HeartbeatPackage(
         header: PackageHeader(
           protocolVer: 1,
           operationCode: 2,
-          seq: heartBeatCount,
+          seq: timer.tick,
         ),
       );
       try {
-        _channel?.sink.add(package.marshal());
+        channel.sink.add(package.marshal());
       } catch (_) {
-        timer.cancel();
+        _lost(channel, _Failure.heartbeat);
       }
-      heartBeatCount++;
     });
   }
 
   void addEventListener(void Function(dynamic) func) {
-    _eventListeners.add(func);
+    if (_active) _eventListeners.add(func);
   }
 
-  @pragma('vm:notify-debugger-on-exception')
   void onData(dynamic data) {
-    final header = PackageHeaderRes.fromBytesData(data as Uint8List);
-    if (header != null) {
-      //心跳包回复不用处理
-      if (header.operationCode == 3) return;
-      if (header.operationCode == 8) {
-        _heartBeat();
+    if (!_active) return;
+    if (data is! List<int>) {
+      _record(_Failure.header);
+      return;
+    }
+    _packets.add(data is Uint8List ? data : Uint8List.fromList(data));
+  }
+
+  void _dispatch(int operation, dynamic body) {
+    final channel = _channel;
+    if (operation == 8 && channel != null) {
+      if (body is! Map || body['code'] != 0) {
+        _lost(channel, _Failure.authentication);
+        return;
       }
-      final List<int> decompressedData;
+      _startHeartbeat(channel);
+    }
+    final length = _eventListeners.length;
+    for (var i = 0; i < length && _active; i++) {
       try {
-        switch (header.protocolVer) {
-          case 0:
-          case 1:
-            _processingData(data);
-            return;
-          case 2:
-            decompressedData = _zlib.convert(Uint8List.sublistView(data, 0x10));
-            break;
-          case 3:
-            decompressedData = Request.brotli.convert(
-              Uint8List.sublistView(data, 0x10),
-            );
-          //debugPrint('Body: ${utf8.decode()}');
-          default:
-            return;
-        }
-        _processingData(
-          decompressedData is Uint8List
-              ? decompressedData
-              : Uint8List.fromList(decompressedData),
-        );
-      } catch (_) {}
+        _eventListeners[i](body);
+      } catch (_) {
+        _record(_Failure.listener);
+      }
     }
   }
 
-  void close() {
-    _active = false;
-    if (kDebugMode) logger.i("$logTag close $hashCode");
-    _timer?.cancel();
-    _timer = null;
-    _eventListeners.clear();
-    _socketSubscription?.cancel();
-    _socketSubscription = null;
-    _channel?.sink.close();
+  void _release() {
+    final channel = _channel;
     _channel = null;
+    _deadline?.cancel();
+    _heartbeat?.cancel();
+    _heartbeat = null;
+    _packets.clear();
+    final opening = _opening;
+    _opening = null;
+    if (opening != null && !opening.isCompleted) opening.complete();
+    _client?.close(force: true);
+    _client = null;
+    _socketSubscription?.cancel().ignore();
+    _socketSubscription = null;
+    channel?.sink.close().ignore();
+  }
+
+  void close() {
+    if (!_active) return;
+    _active = false;
+    _retry?.cancel();
+    _eventListeners.clear();
+    _release();
   }
 }

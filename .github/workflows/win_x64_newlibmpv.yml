@@ -26,10 +26,8 @@ jobs:
           channel: stable
           flutter-version-file: pubspec.yaml
 
-      - name: Add fastforge and Inno Setup
-        run: |
-          dart pub global activate fastforge
-          choco install innosetup
+      - name: Add Inno Setup
+        run: choco install innosetup
 
       - name: Add Chinese language file for Inno Setup
         run: |
@@ -40,20 +38,20 @@ jobs:
         shell: pwsh
         run: lib/scripts/build.ps1
 
+      # Select the media-kit branch before resolving and patching the packages.
+      - name: Apply NewLibmpv Patch
+        run: git apply lib/scripts/newlibmpv.patch
+
       - name: Apply Patch
         shell: pwsh
         run: lib/scripts/patch.ps1 windows
 
-      # 重新指向 media-kit 的 upstream 分支并回退 ee148aa 的播放器改动（新版 libmpv）
-      - name: Apply NewLibmpv Patch & update dependencies
-        shell: pwsh
-        run: |
-          git apply lib/scripts/newlibmpv.patch
-          flutter pub get
+      - name: Activate fastforge in the build cache
+        run: dart pub global activate fastforge
 
       - name: Build Windows
         run: |
-          fastforge package --platform windows --targets exe --flutter-build-args="dart-define-from-file=pili_release.json" --skip-clean
+          fastforge package --platform windows --targets exe --flutter-build-args="dart-define-from-file=pili_release.json,no-pub" --skip-clean
 
       # 产物重命名为含有 NewLibmpv 后缀
       - name: Prepare Upload

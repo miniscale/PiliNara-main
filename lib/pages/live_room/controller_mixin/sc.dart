@@ -9,7 +9,26 @@ mixin _LiveSCMixin on GetxController, _LiveDataMixin {
   final superChatType = Pref.superChatType;
   late final showSuperChat = superChatType != SuperChatType.disable;
   final superChatTimeType = Pref.superChatTimeType;
-  late final RxList<SuperChatItem> superChatMsg = <SuperChatItem>[].obs;
+  final _scRevision = 0.obs;
+  SuperChatBuffer? _scBuffer;
+
+  SuperChatBuffer get _superChat {
+    // Room metadata can replace a short room number with the canonical ID.
+    final current = _scBuffer;
+    if (current != null && current.roomId == roomId) return current;
+    current?.dispose();
+    return _scBuffer = SuperChatBuffer(
+      roomId: roomId,
+      persistent: superChatType == SuperChatType.persist,
+      onChanged: () => _scRevision.value++,
+    );
+  }
+
+  List<SuperChatItem> get superChatMsg {
+    // At capacity, the newest item changes without changing the count.
+    _scRevision.value;
+    return _superChat.items;
+  }
 
   late final RxInt pageIndex = 0.obs;
   PageController? pageController;
@@ -21,22 +40,25 @@ mixin _LiveSCMixin on GetxController, _LiveDataMixin {
   }
 
   Future<void> getSuperChatMsg(bool Function() isCurrent) async {
-    final res = await LiveHttp.superChatMsg(roomId);
-    if (!isCurrent()) return;
+    final requestRoomId = roomId;
+    final res = await LiveHttp.superChatMsg(requestRoomId);
+    if (!isCurrent() || requestRoomId != roomId) return;
     if (res.dataOrNull?.list case final list? when list.isNotEmpty) {
-      superChatMsg.addAll(list);
+      _superChat.addHistory(list);
     }
   }
 
-  void clearSC() {
-    superChatMsg.removeWhere((e) => e.expired);
+  void mergeSuperChat(SuperChatItem item) {
+    if (showSuperChat && !isControllerClosed) _superChat.addLive(item);
   }
+
+  void removeOldestSuperChat() => _scBuffer?.removeOldest();
 
   void _disposeSuperChat() {
     pageController?.dispose();
     pageController = null;
     if (showSuperChat) {
-      superChatMsg.clear();
+      _scBuffer?.dispose();
       if (enableFSSC) fsSC.value = null;
     }
   }

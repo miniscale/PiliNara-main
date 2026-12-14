@@ -126,7 +126,7 @@ class LiveRoomChatPanel extends StatelessWidget {
                                     ..onTap = () =>
                                         Get.toNamed('/member?mid=${reply.mid}'),
                                 ),
-                              _buildMsg(devicePixelRatio, item),
+                              buildMessageSpan(devicePixelRatio, item),
                             ],
                           ),
                         ),
@@ -153,9 +153,10 @@ class LiveRoomChatPanel extends StatelessWidget {
             right: 0,
             child: TextButton(
               onPressed: () {
-                final item = SuperChatItem.random;
+                final item = SuperChatItem.random
+                  ..roomid = liveRoomController.roomId;
                 liveRoomController
-                  ..superChatMsg.insert(0, item)
+                  ..mergeSuperChat(item)
                   ..addDm(item);
               },
               child: const Text('add superchat'),
@@ -165,11 +166,7 @@ class LiveRoomChatPanel extends StatelessWidget {
             right: 0,
             top: 90,
             child: TextButton(
-              onPressed: () {
-                if (liveRoomController.superChatMsg.isNotEmpty) {
-                  liveRoomController.superChatMsg.removeLast();
-                }
-              },
+              onPressed: liveRoomController.removeOldestSuperChat,
               child: const Text('remove superchat'),
             ),
           ),
@@ -241,7 +238,7 @@ class LiveRoomChatPanel extends StatelessWidget {
     );
   }
 
-  InlineSpan _buildMsg(double devicePixelRatio, DanmakuMsg obj) {
+  static InlineSpan buildMessageSpan(double devicePixelRatio, DanmakuMsg obj) {
     final uemote = obj.uemote;
     if (uemote != null) {
       // "room_{{room_id}}_{{int}}", "official_{{int}}" or "upower_[{{emote}}]"
@@ -268,11 +265,14 @@ class LiveRoomChatPanel extends StatelessWidget {
       );
     }
     final emots = obj.emots;
-    if (emots != null) {
-      RegExp regExp = RegExp(emots.keys.map(RegExp.escape).join('|'));
+    final pattern = emots?.keys
+        .where((key) => key.isNotEmpty)
+        .map(RegExp.escape)
+        .join('|');
+    if (emots != null && pattern != null && pattern.isNotEmpty) {
       final List<InlineSpan> spanChildren = <InlineSpan>[];
       obj.text.splitMapJoin(
-        regExp,
+        RegExp(pattern),
         onMatch: (match) {
           final key = match[0]!;
           final emote = emots[key]!;

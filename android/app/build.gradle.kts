@@ -1,4 +1,3 @@
-import com.android.build.gradle.internal.api.ApkVariantOutputImpl
 import org.jetbrains.kotlin.konan.properties.Properties
 
 plugins {
@@ -82,12 +81,13 @@ android {
             applicationIdSuffix = ".debug"
         }
     }
+}
 
-    applicationVariants.all {
-        val variant = this
-        variant.outputs.forEach { output ->
-            (output as ApkVariantOutputImpl).versionCodeOverride = flutter.versionCode
-        }
+// Keep Flutter's split-per-ABI hook from adding an ABI offset after onVariants.
+extra["force-version-code-ignoring-abi"] = true
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { it.versionCode.set(flutter.versionCode) }
     }
 }
 

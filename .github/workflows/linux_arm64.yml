@@ -42,12 +42,12 @@ jobs:
           echo "Flutter version: $version"
         shell: bash
 
-      - name: Cache Flutter SDK
+      - name: Restore clean Flutter SDK
         id: flutter-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/flutter
-          key: linux-arm64-${{ steps.flutter.outputs.version }}
+          key: linux-arm64-v2-${{ steps.flutter.outputs.version }}
 
       - name: Setup flutter
         run: |
@@ -66,6 +66,14 @@ jobs:
             exit 1
           fi
         shell: bash
+
+      # Persist only the unmodified SDK. The following framework patches are job-specific.
+      - name: Save clean Flutter SDK
+        if: steps.flutter-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/flutter
+          key: ${{ steps.flutter-cache.outputs.cache-primary-key }}
 
       - name: Set and Extract version
         shell: pwsh

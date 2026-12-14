@@ -1,14 +1,6 @@
 name: Build
 
 on:
-  # pull_request:
-  #     types:
-  #         - opened
-  #         - synchronize
-  #         - reopened
-  #         - ready_for_review
-  #     paths-ignore:
-  #         - "**.md"
   workflow_dispatch:
     inputs:
       build_android:
@@ -54,7 +46,7 @@ on:
 
 jobs:
   android:
-    if: ${{ (github.event_name == 'pull_request' && github.repository == 'Starfallan/PiliNara') || github.event.inputs.build_android == 'true' }}
+    if: ${{ inputs.build_android }}
     name: Release Android
     runs-on: ubuntu-latest
     permissions: write-all
@@ -81,15 +73,16 @@ jobs:
         with:
           channel: stable
           flutter-version-file: pubspec.yaml
-          cache: true
+
+      - name: Set and Extract version
+        shell: pwsh
+        run: lib/scripts/build.ps1 android
 
       - name: Apply Patch
         shell: pwsh
         run: lib/scripts/patch.ps1 android
-        continue-on-error: true
 
       - name: Write key
-        if: github.event_name == 'workflow_dispatch'
         run: |
           if [ ! -z "${{ secrets.SIGN_KEYSTORE_BASE64 }}" ]; then
             echo "${{ secrets.SIGN_KEYSTORE_BASE64 }}" | base64 --decode > android/app/key.jks
@@ -99,17 +92,8 @@ jobs:
             echo keyPassword='${{ secrets.KEY_PASSWORD }}' >> android/key.properties
           fi
 
-      - name: Set and Extract version
-        shell: pwsh
-        run: lib/scripts/build.ps1 android
-
       - name: Flutter Build Release Apk
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        run: flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --pub
-
-      - name: Flutter Build Dev Apk
-        if: ${{ github.event_name == 'pull_request' }}
-        run: flutter build apk --release --split-per-abi --android-project-arg dev=1 --pub
+        run: flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --no-pub
 
       - name: Rename APKs
         shell: bash
@@ -120,11 +104,11 @@ jobs:
           done
 
       - name: Release
-        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
+        if: ${{ inputs.tag != '' }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.tag }}
-          name: ${{ github.event.inputs.tag }}
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
           target_commitish: ${{ github.sha }}
           files: PiliNara_android_*.apk
 
@@ -150,43 +134,43 @@ jobs:
           path: PiliNara_android_*_x86_64.apk
 
   ios:
-    if: ${{ (github.event_name == 'pull_request' && github.repository == 'Starfallan/PiliNara') || github.event.inputs.build_ios == 'true' }}
+    if: ${{ inputs.build_ios }}
     uses: ./.github/workflows/ios.yml
     permissions: write-all
     with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+      tag: ${{ inputs.tag }}
 
   mac:
-    if: ${{ github.event.inputs.build_mac == 'true' }}
+    if: ${{ inputs.build_mac }}
     uses: ./.github/workflows/mac.yml
     permissions: write-all
     with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+      tag: ${{ inputs.tag }}
 
   win_x64:
-    if: ${{ (github.event_name == 'pull_request' && github.repository == 'Starfallan/PiliNara') || github.event.inputs.build_win_x64 == 'true' }}
+    if: ${{ inputs.build_win_x64 }}
     uses: ./.github/workflows/win_x64.yml
     permissions: write-all
     with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+      tag: ${{ inputs.tag }}
 
   win_x64_newlibmpv:
-    if: ${{ github.event.inputs.build_win_x64_newlibmpv == 'true' }}
+    if: ${{ inputs.build_win_x64_newlibmpv }}
     uses: ./.github/workflows/win_x64_newlibmpv.yml
     permissions: write-all
     with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+      tag: ${{ inputs.tag }}
 
   linux_x64:
-    if: ${{ github.event.inputs.build_linux_x64 == 'true' }}
+    if: ${{ inputs.build_linux_x64 }}
     uses: ./.github/workflows/linux_x64.yml
     permissions: write-all
     with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+      tag: ${{ inputs.tag }}
 
   linux_arm64:
-    if: ${{ github.event.inputs.build_linux_arm64 == 'true' }}
+    if: ${{ inputs.build_linux_arm64 }}
     uses: ./.github/workflows/linux_arm64.yml
     permissions: write-all
     with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+      tag: ${{ inputs.tag }}

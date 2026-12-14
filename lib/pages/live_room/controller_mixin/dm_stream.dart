@@ -44,36 +44,55 @@ mixin _LiveDMStreamMixin
       if (showSuperChat && superChatMsg.isEmpty) getSuperChatMsg(isCurrent);
       var info = dmInfo;
       if (info == null) {
-        final res = await LiveHttp.liveRoomGetDanmakuToken(roomId: roomId);
-        if (!isCurrent()) return;
-        info = dmInfo = res.dataOrNull;
+        try {
+          final res = await LiveHttp.liveRoomGetDanmakuToken(roomId: roomId);
+          if (!isCurrent()) return;
+          info = dmInfo = res.dataOrNull;
+        } catch (_) {
+          if (!isCurrent()) return;
+        }
       }
-      if (info != null && info.hostList.isNotEmpty) _initDm(info);
+      if (info == null || info.hostList.isEmpty) {
+        logger.w('LiveMessageStream: missing connection info');
+        _streamStatus(.failed);
+      } else {
+        if (!isCurrent()) return;
+        _initDm(info, isCurrent);
+      }
     } finally {
       if (epoch == _streamEpoch) _loadingStream = false;
     }
   }
 
-  void _initDm(LiveDmInfoData info) {
-    _msgStream =
-        LiveMessageStream(
-            streamToken: info.token,
-            roomId: roomId,
-            uid: Accounts.heartbeat.mid,
-            servers: info.hostList
-                .map((host) => 'wss://${host.host}:${host.wssPort}/sub')
-                .toList(),
-          )
-          ..addEventListener(_danmakuListener)
-          ..init();
+  void _streamStatus(LiveStreamStatus status) {
+    if (status == .failed) dmInfo = null;
+    if (isInPipMode.value) return;
+    SmartDialog.showToast(switch (status) {
+      .reconnecting => '弹幕连接中断，正在重试',
+      .failed => '弹幕地址连接失败，请检查网络后重新进入直播间',
+    });
+  }
+
+  void _initDm(LiveDmInfoData info, bool Function() isCurrent) {
+    _msgStream = LiveMessageStream(
+      streamToken: info.token,
+      roomId: roomId,
+      uid: Accounts.heartbeat.mid,
+      servers: info.hostList
+          .map((host) => 'wss://${host.host}:${host.wssPort}/sub')
+          .toList(),
+      onStatus: (status) {
+        if (isCurrent()) _streamStatus(status);
+      },
+      onDiagnostic: (message) => logger.w('LiveMessageStream: $message'),
+    )..addEventListener(_danmakuListener);
+    _msgStream!.init();
   }
 
   void addDm(Object msg) => messages.add(msg);
 
-  @pragma('vm:notify-debugger-on-exception')
   void _danmakuListener(dynamic obj) {
-    try {
-      // logger.i(' 原始弹幕消息 ======> ${jsonEncode(obj)}');
+    if (obj is Map && !isControllerClosed) {
       switch (obj['cmd']) {
         case 'DANMU_MSG':
           final info = obj['info'];
@@ -140,7 +159,7 @@ mixin _LiveDMStreamMixin
           break;
         case 'SUPER_CHAT_MESSAGE' when showSuperChat:
           final item = SuperChatItem.fromJson(obj['data'], roomId);
-          superChatMsg.insert(0, item);
+          mergeSuperChat(item);
           addDm(item);
           if (!enableFSSC) return;
           if (Platform.isAndroid && AndroidHelper.isPipMode) return;
@@ -185,9 +204,6 @@ mixin _LiveDMStreamMixin
           title.value = obj['data']['title'];
           break;
         case 'MESSAGEBOX_USER_MEDAL_CHANGE':
-          if (kDebugMode) {
-            debugPrint(Utils.jsonEncoder.convert(obj));
-          }
           if (isMainLogin) {
             final json = obj['data']['uinfo_medal'];
             final updateRuid = json['ruid'];
@@ -198,10 +214,6 @@ mixin _LiveDMStreamMixin
             }
           }
           break;
-      }
-    } catch (e, s) {
-      if (kDebugMode) {
-        Utils.reportError(e, s);
       }
     }
   }

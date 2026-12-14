@@ -52,33 +52,18 @@ jobs:
               with:
                   channel: stable
                   flutter-version-file: pubspec.yaml
-                  cache: true
 
-            - name: revert new overscrollindicator
-              working-directory: ${{ env.FLUTTER_ROOT }}
-              run: |
-                git config --global user.name "ci"
-                git config --global user.email "example@example.com"
-                git stash || true
-                git revert 362b1de29974ffc1ed6faa826e1df870d7bec75f --no-edit
-                git reset --soft HEAD~1
-                git stash pop || true
-              continue-on-error: true
+            - name: Set and Extract version
+              shell: pwsh
+              run: lib/scripts/build.ps1 android
 
-            - name: apply bottom sheet patch
-              working-directory: ${{ env.FLUTTER_ROOT }}
-              run: git apply $GITHUB_WORKSPACE/lib/scripts/bottom_sheet_patch.diff || true
-              continue-on-error: true
+            - name: Apply Patch
+              shell: pwsh
+              run: lib/scripts/patch.ps1 android
 
-            - name: apply modal barrier patch
-              working-directory: ${{ env.FLUTTER_ROOT }}
-              run: git apply $GITHUB_WORKSPACE/lib/scripts/modal_barrier_patch.diff || true
-              continue-on-error: true
-
-            - name: apply mouse cursor patch
-              working-directory: ${{ env.FLUTTER_ROOT }}
-              run: git apply $GITHUB_WORKSPACE/lib/scripts/mouse_cursor_patch.diff || true
-              continue-on-error: true
+            - name: Test live chat buffer
+              if: github.event_name == 'pull_request'
+              run: flutter test --no-pub test/live_chat_buffer_test.dart
 
             - name: Write key
               if: github.event_name == 'workflow_dispatch'
@@ -91,12 +76,8 @@ jobs:
                     echo keyPassword='${{ secrets.KEY_PASSWORD }}' >> android/key.properties
                   fi
 
-            - name: Set and Extract version
-              shell: pwsh
-              run: lib/scripts/build.ps1 android
-
             - name: flutter build apk
-              run: flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --pub
+              run: flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --no-pub
 
             - name: rename
               run: |

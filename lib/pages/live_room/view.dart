@@ -36,7 +36,6 @@ import 'package:PiliPlus/pages/live_room/widgets/header_control.dart';
 import 'package:PiliPlus/pages/video/widgets/player_focus.dart';
 import 'package:PiliPlus/pages/webview/view.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
-import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
@@ -83,7 +82,6 @@ class _LiveRoomPageState extends State<LiveRoomPage>
         MedalSettingMixin,
         LiveMedalMixin {
   late final fullScreenSCWidth = Pref.fullScreenSCWidth;
-  PlayOwner get _playOwner => (tag: heroTag, type: null);
   final String heroTag = Utils.generateRandomString(6);
   @override
   late final LiveRoomController liveController;
@@ -218,7 +216,11 @@ class _LiveRoomPageState extends State<LiveRoomPage>
         LivePipOverlayService.isCurrentLiveRoom(currentEntryRoomId);
 
     // 无论是否是同一个房间，既然进入了直播详情页，就关闭现有的小窗（不销毁播放器）
+    PlPlayerController? inheritedPlayer;
     if (LivePipOverlayService.isInPipMode) {
+      inheritedPlayer =
+          LivePipOverlayService.getSavedController<LiveRoomController>()
+              ?.detachedPipPlayer;
       // 本页随后会新建 controller 并自开弹幕流/通知条目，旧 controller 就此退休
       LivePipOverlayService.cleanupSavedController();
       if (isReturningFromPip &&
@@ -246,15 +248,18 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     }
 
     liveController = Get.put(
-      LiveRoomController(heroTag, fromPip: isReturningFromPip),
+      LiveRoomController(
+        heroTag,
+        fromPip: isReturningFromPip,
+        inheritedPlayer: inheritedPlayer,
+      ),
       tag: heroTag,
     );
     plPlayerController = liveController.plPlayerController
       ..addStatusLister(playerListener);
-    _setPlayCallBack();
     liveController.onRequestInAppPip = _enterLivePipManually;
 
-    if (isReturningFromPip) {
+    if (isReturningFromPip && liveController.hasLiveSource) {
       liveController.isInPipMode.value = false;
       plPlayerController
         ..isLive = true
@@ -268,13 +273,6 @@ class _LiveRoomPageState extends State<LiveRoomPage>
         hideSystemBar();
       }
     }
-  }
-
-  void _setPlayCallBack() {
-    PlPlayerController.setPlayCallBack(
-      plPlayerController.play,
-      playOwner: _playOwner,
-    );
   }
 
   @override
@@ -313,18 +311,22 @@ class _LiveRoomPageState extends State<LiveRoomPage>
   Future<void> _onPopNext() async {
     final resumeEpoch = _liveResumeEpoch;
     final (:shouldPlay, :needsRecovery) = _prepareLiveRoomResume();
+    liveController.claimPlayback();
+    plPlayerController = liveController.plPlayerController;
 
     if (needsRecovery && !liveController.isUnstartedRoom.value) {
-      await liveController.playerInit(autoplay: shouldPlay);
+      await liveController.restorePlayback(autoplay: shouldPlay);
       if (!_canResumeLiveRoom(resumeEpoch)) return;
-      plPlayerController = liveController.plPlayerController;
       liveController.isLoaded.refresh();
     }
 
-    if (!_canResumeLiveRoom(resumeEpoch)) return;
+    if (!_canResumeLiveRoom(resumeEpoch) || !liveController.ownsPlayback) {
+      return;
+    }
     if (!liveController.isUnstartedRoom.value &&
-        !_hasLiveRoomSource(plPlayerController)) {
-      throw StateError('直播播放源恢复失败');
+        !liveController.hasLiveSource) {
+      plPlayerController.addStatusLister(playerListener);
+      return;
     }
 
     if (!plPlayerController.isLive) {
@@ -332,7 +334,6 @@ class _LiveRoomPageState extends State<LiveRoomPage>
       liveController.isLoaded.refresh();
     }
     plPlayerController.danmakuController = liveController.danmakuController;
-    _setPlayCallBack();
     liveController.startService(startDM: false);
 
     if (liveController.isUnstartedRoom.value) {
@@ -355,6 +356,7 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     plPlayerController.removeStatusLister(playerListener);
     // 未开播时内容就是弹幕流本身，不能随播放状态关闭
     if (liveController.isUnstartedRoom.value) {
+      liveController.releasePlayback();
       super.didPushNext();
       return;
     }
@@ -367,13 +369,13 @@ class _LiveRoomPageState extends State<LiveRoomPage>
       liveController
         ..danmakuController?.clear()
         ..stopService()
-        ..isPlaying = plPlayerController.playerStatus.isPlaying;
+        ..releasePlayback();
     }
     super.didPushNext();
   }
 
   void playerListener(PlayerStatus status) {
-    if (liveController.isUnstartedRoom.value) {
+    if (!liveController.ownsPlayback || liveController.isUnstartedRoom.value) {
       return;
     }
     if (status.isPlaying) {
@@ -389,8 +391,9 @@ class _LiveRoomPageState extends State<LiveRoomPage>
 
   @override
   void dispose() {
-    final isInLivePip = LivePipOverlayService.isCurrentLiveRoom(
-      liveController.roomId,
+    final isInLivePip = identical(
+      LivePipOverlayService.getSavedController<LiveRoomController>(),
+      liveController,
     );
     if (!isInLivePip && !_isEnteringPipMode) {
       videoPlayerServiceHandler?.onVideoDetailDispose(heroTag);
@@ -399,13 +402,8 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     if (Platform.isAndroid && !plPlayerController.setSystemBrightness) {
       ScreenBrightnessPlatform.instance.resetApplicationScreenBrightness();
     }
-    if (!isInLivePip && !_isEnteringPipMode) {
-      PlPlayerController.setPlayCallBack(null);
-    }
     plPlayerController.removeStatusLister(playerListener);
-    if (liveController.onRequestInAppPip == _enterLivePipManually) {
-      liveController.onRequestInAppPip = null;
-    }
+    liveController.detachPage();
     if (!isInLivePip && !_isEnteringPipMode) {
       plPlayerController.dispose();
     }
@@ -429,7 +427,11 @@ class _LiveRoomPageState extends State<LiveRoomPage>
       if (!plPlayerController.showDanmaku) {
         liveController
           ..refreshMsgIfNeeded()
-          ..startService(startDM: false);
+          ..startService(
+            startDM:
+                liveController.isUnstartedRoom.value ||
+                plPlayerController.playerStatus.isPlaying,
+          );
         plPlayerController.showDanmaku = true;
       }
     } else if (state == .paused) {
@@ -705,6 +707,7 @@ class _LiveRoomPageState extends State<LiveRoomPage>
       didPop,
       result,
       pauseOnPop: !_isEnteringPipMode,
+      keepPlayOwner: _isEnteringPipMode,
     );
   }
 
@@ -770,10 +773,9 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     if (plPlayerController.isDesktopPip || plPlayerController.isPipMode) {
       return false;
     }
-    if (!plPlayerController.isLive) {
-      return false;
-    }
-    if (plPlayerController.videoPlayerController == null) {
+    if (!liveController.ownsPlayback ||
+        !liveController.hasLiveSource ||
+        liveController.isUnstartedRoom.value) {
       return false;
     }
     // 如果即将进入听视频界面，不开启小窗(没啥用，直播间没有相关入口，但还是留着吧？)
@@ -832,17 +834,17 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     }
     // 路由 pop 时 onClose 已因 isInPipMode 跳过清理，下方 Get.delete 对已
     // 注销实例是空操作，弹幕流与计时器需在此显式关闭
+    final wasOwner = liveController.ownsPlayback;
     liveController.disposeAfterPip();
-    if (mounted && !liveController.isClosed) {
+    if (liveController.hasLivePage) {
       liveController.isPlaying = false;
-      if (_hasLiveRoomSource(plPlayerController)) plPlayerController.pause();
+      if (wasOwner && liveController.hasLiveSource) plPlayerController.pause();
       return;
     }
     videoPlayerServiceHandler?.onVideoDetailDispose(heroTag);
     if (Platform.isAndroid && !plPlayerController.setSystemBrightness) {
       ScreenBrightnessPlatform.instance.resetApplicationScreenBrightness();
     }
-    PlPlayerController.setPlayCallBack(null);
     plPlayerController
       ..removeStatusLister(playerListener)
       ..dispose();
@@ -856,6 +858,7 @@ class _LiveRoomPageState extends State<LiveRoomPage>
       _liveRoomAway = true;
       _liveResumeEpoch += 1;
       liveController.isPlaying =
+          !liveController.isLoaded.value ||
           plPlayerController.playerStatus.isPlaying;
     }
     return _liveResumeEpoch;
@@ -905,15 +908,6 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     return resumeFuture;
   }
 
-  bool _hasLiveRoomSource(PlPlayerController player) {
-    return identical(player, PlPlayerController.instance) &&
-        player.videoPlayerController != null &&
-        player.isLive &&
-        player.roomId == liveController.roomId &&
-        player.cid == null &&
-        player.dataStatus.value == DataStatus.loaded;
-  }
-
   bool _reconcilePipOnResume() {
     _isEnteringPipMode = false;
     liveController.isInPipMode.value = false;
@@ -935,9 +929,7 @@ class _LiveRoomPageState extends State<LiveRoomPage>
 
     final sameRoom =
         LivePipOverlayService.currentRoomId == liveController.roomId;
-    final sameSource = _hasLiveRoomSource(
-      liveController.plPlayerController,
-    );
+    final sameSource = liveController.hasLiveSource;
 
     if (sameRoom && sameSource) {
       if (!_pipRestoreInFlight ||
@@ -974,21 +966,16 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     final ownerBeforeCleanup = PlPlayerController.playOwner;
     final bool shouldPlay =
         !liveController.isUnstartedRoom.value &&
-        (liveController.isPlaying ??
-            plPlayerController.playerStatus.isPlaying);
+        (liveController.isPlaying ?? plPlayerController.playerStatus.isPlaying);
 
     final restoringSameRoomPip = _reconcilePipOnResume();
     plPlayerController = liveController.plPlayerController;
 
     final bool needsRecovery =
-        !_hasLiveRoomSource(plPlayerController) ||
+        !liveController.hasLiveSource ||
         (ownerBeforeCleanup != null &&
-            ownerBeforeCleanup != _playOwner &&
+            ownerBeforeCleanup != liveController.playOwner &&
             !restoringSameRoomPip);
-
-    if (needsRecovery) {
-      liveController.isReturningFromPip = false;
-    }
 
     return (
       shouldPlay: shouldPlay,

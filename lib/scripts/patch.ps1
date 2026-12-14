@@ -2,14 +2,42 @@ param(
     [string]$platform = ""
 )
 
-$env:GIT_AUTHOR_NAME = "ci"
-$env:GIT_AUTHOR_EMAIL = "example@example.com"
-$env:GIT_COMMITTER_NAME = "ci"
-$env:GIT_COMMITTER_EMAIL = "example@example.com"
+$ErrorActionPreference = 'Stop'
+$workspace = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
+if (-not $env:FLUTTER_ROOT -or -not (Test-Path -LiteralPath "$env:FLUTTER_ROOT/packages/flutter/pubspec.yaml")) {
+    throw 'Set FLUTTER_ROOT to a clean, disposable Flutter SDK before applying patches.'
+}
 
-# TODO: remove
-# https://github.com/flutter/flutter/issues/182281
-$NewOverScrollIndicator = "362b1de29974ffc1ed6faa826e1df870d7bec75f";
+function Invoke-Patches([string]$directory, [string[]]$files) {
+    foreach ($file in $files) {
+        git -C $directory apply (Join-Path $workspace $file)
+        if ($LASTEXITCODE -ne 0) { throw "git apply failed for $file in $directory (exit $LASTEXITCODE)" }
+        Write-Host "$file applied"
+    }
+}
+
+function Get-PackageRoot([string]$name) {
+    $entries = @($config.packages | Where-Object { $_.name -ceq $name })
+    if ($entries.Count -ne 1 -or -not $entries[0].rootUri) {
+        throw "Expected one resolved $name rootUri in $configPath"
+    }
+    $uri = [uri]::new($configUri, [string]$entries[0].rootUri)
+    if (-not $uri.IsFile) { throw "Unsupported rootUri for $name ($uri)" }
+    $root = [IO.Path]::GetFullPath($uri.LocalPath)
+    $relative = [IO.Path]::GetRelativePath($env:PUB_CACHE, $root)
+    if ([IO.Path]::IsPathRooted($relative) -or $relative -match '^\.\.?([\\/]|$)') {
+        throw "Refusing to patch $name outside this build's PUB_CACHE ($root)"
+    }
+    # A path dependency or link must never redirect writes into a shared cache.
+    $directory = Get-Item -LiteralPath $root
+    if (-not $directory.PSIsContainer) { throw "Missing package directory for $name ($root)" }
+    while ($directory -and $directory.FullName -ne $env:PUB_CACHE) {
+        if ($directory.LinkType) { throw "Refusing linked directory $directory for $name" }
+        $directory = $directory.Parent
+    }
+    if (-not $directory) { throw "Unable to verify $name inside PUB_CACHE ($root)" }
+    return $root
+}
 
 # set `gestureSettings`
 $BottomSheetAndroidPatch = "lib/scripts/bottom_sheet_android.patch"
@@ -112,25 +140,10 @@ $GeetestIOSPatch = "lib/scripts/geetest_ios.patch"
 
 $DoubleTapGesturePatch = "lib/scripts/double_tap_gesture.patch"
 
-if ($platform.ToLower() -eq "ios") {
-    git apply $BottomSheetIOSPiliPlusPatch
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "$BottomSheetIOSPiliPlusPatch applied"
-    } else {
-        throw "$LASTEXITCODE"
-    }
-    git apply $GeetestIOSPatch
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "$GeetestIOSPatch applied"
-    } else {
-        throw "$LASTEXITCODE"
-    }
+if ($platform -eq "ios") {
+    Invoke-Patches $workspace @($BottomSheetIOSPiliPlusPatch, $GeetestIOSPatch)
 }
 
-Set-Location $env:FLUTTER_ROOT
-
-$picks   = @()
-$reverts = @()
 $patches = @($ModalBarrierPatch, $TextSelectionPatch, $MouseCursorPatch,
             $ImageAnimPatch, $LayoutBuilderPatch, $NavigationDrawerPatch,
             $PopupMenuPatch, $FABPatch, $NullSafetySelectableRegionPatch,
@@ -140,64 +153,21 @@ $patches = @($ModalBarrierPatch, $TextSelectionPatch, $MouseCursorPatch,
             $TextPainterPatch, $SliverPatch, $RefreshIndicatorPatch,
             $DoubleTapGesturePatch, $MediaQueryPatch)
 
-switch ($platform.ToLower()) {
+switch ($platform) {
     "android" {
         $patches += $BottomSheetAndroidPatch
         $patches += $ScrollViewPatch
         $patches += $NavigatorPatch
         $patches += $PredictiveBackPatch
-
-        git reset --hard HEAD
     }
     "ios" {
         $patches += $ScrollViewPatch
         $patches += $BottomSheetIOSFlutterPatch
         $patches += $NavigatorPatch
     }
-    "linux" {
-        git reset --hard HEAD
-    }
-    "macos" {
-    }
-    "windows" {
-    }
-    default {}
 }
 
-foreach ($pick in $picks) {
-    git stash
-    git cherry-pick $pick --no-edit
-    if ($LASTEXITCODE -eq 0) {
-        git reset --soft HEAD~1
-        Write-Host "$pick picked"
-    } else {
-        throw "$LASTEXITCODE"
-    }
-    git stash pop
-}
-
-foreach ($revert in $reverts) {
-    git stash
-    git revert $revert --no-edit
-    if ($LASTEXITCODE -eq 0) {
-        git reset --soft HEAD~1
-        Write-Host "$revert reverted"
-    } else {
-        throw "$LASTEXITCODE"
-    }
-    git stash pop
-}
-
-foreach ($patch in $patches) {
-    git apply "$env:GITHUB_WORKSPACE/$patch"
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "$patch applied"
-    } else {
-        throw "$LASTEXITCODE"
-    }
-}
-
-Set-Location $env:GITHUB_WORKSPACE
+Invoke-Patches $env:FLUTTER_ROOT $patches
 
 $BottomSheetAndroidPatchMaterial = "lib/scripts/material/bottom_sheet_android.patch"
 
@@ -223,105 +193,44 @@ $patches_material = @($ModalBarrierPatchMaterial, $NavigationDrawerPatchMaterial
                     $FABPatchMaterial, $TextFieldPatchMaterial, $ScaffoldPatchMaterial, $RefreshIndicatorPatchMaterial,
                     $TabsPatchMaterial)
 
-$PubCacheDir = "~/.pub-cache"
-
-switch ($platform.ToLower()) {
+switch ($platform) {
     "android" {
         $patches_material += $BottomSheetAndroidPatchMaterial
     }
     "ios" {
         $patches_material += $BottomSheetIOSFlutterMaterialPatchMaterial
     }
-    "linux" {
-    }
-    "macos" {
-    }
-    "windows" {
-        $PubCacheDir = "$env:LOCALAPPDATA/Pub/Cache"
-    }
-    default {}
 }
 
+# Resolve in a fresh cache. Never select, delete or patch a shared hosted package.
+$temp = $env:RUNNER_TEMP ?? [IO.Path]::GetTempPath()
+$env:PUB_CACHE = (New-Item -ItemType Directory -Path (Join-Path $temp "pili-pub-$([guid]::NewGuid())")).FullName
+Push-Location -LiteralPath $workspace
 try {
-    $MaterialUiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory |
-        Where-Object { $_.Name -like "material_ui-*" } |
-        Select-Object -Last 1
-
-    if ($MaterialUiDir) {
-        Remove-Item -Path $MaterialUiDir.FullName -Recurse -Force
-    }
-} catch {
+    flutter pub get
+    if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed (exit $LASTEXITCODE)" }
+} finally {
+    Pop-Location
 }
 
-flutter pub get
-
-$MaterialUiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory |
-    Where-Object { $_.Name -like "material_ui-*" } |
-    Select-Object -Last 1
-
-if (-not $MaterialUiDir) {
-    throw "material_ui package not found in pub cache"
+$configPath = Join-Path $workspace '.dart_tool/package_config.json'
+$configUri = [uri]::new(([uri]::new($configPath)).AbsoluteUri)
+$config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+$previousCeiling = $env:GIT_CEILING_DIRECTORIES
+try {
+    # git apply silently skips package paths if it discovers a parent repository.
+    $env:GIT_CEILING_DIRECTORIES = $env:PUB_CACHE
+    Invoke-Patches (Get-PackageRoot 'material_ui') $patches_material
+    if ($platform -eq 'ios') {
+        Invoke-Patches (Get-PackageRoot 'cupertino_ui') 'lib/scripts/cupertino/bottom_sheet_ios_flutter.patch'
+    }
+} finally {
+    $env:GIT_CEILING_DIRECTORIES = $previousCeiling
 }
 
-Write-Host "material_ui dir: $($MaterialUiDir.FullName)"
-
-Get-ChildItem -Path "$env:GITHUB_WORKSPACE/lib/scripts/material" -Filter *.patch | ForEach-Object {
-    (Get-Content $_.FullName -Raw) -replace "`r`n", "`n" | 
-        Set-Content -NoNewline $_.FullName
+if ($env:GITHUB_ENV) {
+    Add-Content -LiteralPath $env:GITHUB_ENV -Value "PUB_CACHE=$env:PUB_CACHE"
 }
-
-cd $MaterialUiDir.FullName
-
-foreach ($patch in $patches_material) {
-    git apply "$env:GITHUB_WORKSPACE/$patch"
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "$patch applied"
-    } else {
-        throw "$LASTEXITCODE"
-    }
-}
-
-$BottomSheetIOSFlutterPatchCupertino = "lib/scripts/cupertino/bottom_sheet_ios_flutter.patch"
-
-$patches_cupertino = @()
-
-switch ($platform.ToLower()) {
-    "android" {
-    }
-    "ios" {
-        $patches_cupertino += $BottomSheetIOSFlutterPatchCupertino
-    }
-    "linux" {
-    }
-    "macos" {
-    }
-    "windows" {
-    }
-    default {}
-}
-
-$CupertinoUiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory |
-    Where-Object { $_.Name -like "cupertino_ui-*" } |
-    Select-Object -Last 1
-
-if (-not $CupertinoUiDir) {
-    throw "cupertino_ui package not found in pub cache"
-}
-
-Write-Host "cupertino_ui dir: $($CupertinoUiDir.FullName)"
-
-Get-ChildItem -Path "$env:GITHUB_WORKSPACE/lib/scripts/cupertino" -Filter *.patch | ForEach-Object {
-    (Get-Content $_.FullName -Raw) -replace "`r`n", "`n" | 
-        Set-Content -NoNewline $_.FullName
-}
-
-cd $CupertinoUiDir.FullName
-
-foreach ($patch in $patches_cupertino) {
-    git apply "$env:GITHUB_WORKSPACE/$patch"
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "$patch applied"
-    } else {
-        throw "$LASTEXITCODE"
-    }
+if ($env:GITHUB_PATH) {
+    Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:PUB_CACHE 'bin')
 }
