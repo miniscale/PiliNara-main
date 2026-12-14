@@ -5,9 +5,32 @@ mixin _LiveDMMixin
   LiveDmInfoData? dmInfo;
   List<RichTextItem>? savedDanmaku;
 
-  int builtLength = 0;
-  final messages = <dynamic>[].obs;
-  bool get shouldRefresh => builtLength != messages.length;
+  final _chatRevision = 0.obs;
+  late final messages = LiveChatBuffer<Object>(
+    canPublish: () => _canScroll,
+    onPublish: () {
+      _chatRevision.value++;
+      WidgetsBinding.instance.addPostFrameCallback(_scrollToBottom);
+    },
+  );
+
+  int get chatLength {
+    // The length stays constant once the rolling history reaches capacity.
+    _chatRevision.value;
+    return messages.length;
+  }
+
+  bool _chatDisposed = false;
+  bool _scrollingToLatest = false;
+  bool get _canScroll =>
+      !_chatDisposed &&
+      !isFullScreen &&
+      !isInPipMode.rawValue &&
+      pageIndex.rawValue == 0 &&
+      plPlayerController.showDanmaku &&
+      scrollController.positions.length == 1 &&
+      autoScroll &&
+      !disableAutoScroll.rawValue;
 
   bool autoScroll = true;
   late final disableAutoScroll = false.obs;
@@ -15,18 +38,20 @@ mixin _LiveDMMixin
 
   @override
   void onInit() {
-    scrollController = ScrollController()..addListener(_scrollListener);
+    scrollController = ScrollController(
+      onAttach: (_) => refreshMsgIfNeeded(),
+    )..addListener(_scrollListener);
     super.onInit();
   }
 
-  Future<void> prefetchDM() async {
+  Future<void> prefetchDM(bool Function() isCurrent) async {
     final res = await LiveHttp.liveRoomDmPrefetch(roomId: roomId);
+    if (!isCurrent()) return;
     if (res case Success(:final response)) {
       if (response != null && response.isNotEmpty) {
-        messages.addAll(
-          response.where((item) => !isBlocked(item.text, item.extra.mid)),
-        );
-        scrollToBottom();
+        for (final item in response) {
+          if (!isBlocked(item.text, item.extra.mid)) messages.add(item);
+        }
       }
     } else {
       if (kDebugMode) {
@@ -36,24 +61,14 @@ mixin _LiveDMMixin
   }
 
   void refreshMsgIfNeeded() {
-    if (shouldRefresh) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => messages.refresh());
-    }
-  }
-
-  void scrollToBottom() {
-    EasyThrottle.throttle(
-      'liveDm',
-      const Duration(milliseconds: 500),
-      () => WidgetsBinding.instance.addPostFrameCallback(_scrollToBottom),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => messages.flush());
   }
 
   void _scrollToBottom([_]) {
-    if (scrollController.hasClients) {
+    if (_canScroll && scrollController.position.extentAfter > 0) {
       scrollController.animateTo(
         scrollController.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 500),
+        duration: LiveChatBuffer.interval,
         curve: Curves.linearToEaseOut,
       );
     }
@@ -61,43 +76,52 @@ mixin _LiveDMMixin
 
   void handleJumpToBottom() {
     disableAutoScroll.value = false;
-    if (shouldRefresh) {
-      messages.refresh();
-      WidgetsBinding.instance.addPostFrameCallback(_jumpToBottom);
-    } else {
-      _jumpToBottom();
-    }
+    messages.flush();
+    WidgetsBinding.instance.addPostFrameCallback(_jumpToBottom);
   }
 
   void _jumpToBottom([_]) {
-    if (scrollController.hasClients) {
+    if (_canScroll) {
       scrollController.jumpTo(scrollController.position.maxScrollExtent);
+      WidgetsBinding.instance.addPostFrameCallback(_scrollToBottom);
     }
   }
 
   void _scrollListener() {
+    if (scrollController.positions.length != 1) return;
     final userScrollDirection = scrollController.position.userScrollDirection;
     if (userScrollDirection == .forward) {
+      _scrollingToLatest = false;
       disableAutoScroll.value = true;
     } else if (userScrollDirection == .reverse) {
-      final pos = scrollController.position;
-      if (pos.maxScrollExtent - pos.pixels <= 100 && disableAutoScroll.value) {
-        disableAutoScroll.value = false;
-        refreshMsgIfNeeded();
-      }
+      _scrollingToLatest = true;
     }
+  }
+
+  bool onChatScrollEnd(ScrollEndNotification notification) {
+    if (notification.depth == 0 &&
+        _scrollingToLatest &&
+        disableAutoScroll.value &&
+        notification.metrics.extentAfter <= 100) {
+      disableAutoScroll.value = false;
+      refreshMsgIfNeeded();
+    }
+    return false;
+  }
+
+  void _disposeChat() {
+    if (_chatDisposed) return;
+    _chatDisposed = true;
+    messages.dispose();
+    savedDanmaku = null;
+    scrollController
+      ..removeListener(_scrollListener)
+      ..dispose();
   }
 
   @override
   void onClose() {
-    if (!isInPipMode.value) {
-      messages.clear();
-      savedDanmaku?.clear();
-      savedDanmaku = null;
-      scrollController
-        ..removeListener(_scrollListener)
-        ..dispose();
-    }
+    if (!isInPipMode.value) _disposeChat();
     super.onClose();
   }
 }

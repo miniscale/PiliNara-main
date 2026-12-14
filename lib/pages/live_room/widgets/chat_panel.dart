@@ -1,5 +1,4 @@
 import 'package:PiliPlus/common/widgets/badge.dart';
-import 'package:PiliPlus/common/widgets/flutter/live_list_view.dart';
 import 'package:PiliPlus/common/widgets/flutter/popup_menu.dart';
 import 'package:PiliPlus/common/widgets/gesture/tap_gesture_recognizer.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
@@ -47,18 +46,14 @@ class LiveRoomChatPanel extends StatelessWidget {
     return Stack(
       children: [
         Obx(
-          () => LiveListView.separated(
+          () => ListView.separated(
             key: const PageStorageKey(LiveRoomChatPanel),
-            // multiply by 2 to account for separators
-            initialIndex: liveRoomController.trimDmIndex * 2,
             padding: const .symmetric(horizontal: 12),
             controller: liveRoomController.scrollController,
             separatorBuilder: (_, _) => const SizedBox(height: 8),
-            itemCount: liveRoomController.builtLength =
-                liveRoomController.messages.length,
+            itemCount: liveRoomController.chatLength,
             physics: platformClampingPhysics,
             itemBuilder: (_, index) {
-              liveRoomController.chatSimpleIndex = index;
               final item = liveRoomController.messages[index];
               if (item is DanmakuMsg) {
                 WidgetSpan? medal;
@@ -404,9 +399,8 @@ class LiveRoomChatPanel extends StatelessWidget {
       if (autoScroll && context.mounted) {
         liveRoomController
           ..autoScroll = true
-          ..scrollToBottom();
+          ..handleJumpToBottom();
       }
     });
   }
 }
-

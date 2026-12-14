@@ -26,6 +26,7 @@ import 'package:PiliPlus/models_new/live/live_trace/data.dart';
 import 'package:PiliPlus/pages/common/publish/publish_route.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/fans_medal/controller.dart';
+import 'package:PiliPlus/pages/live_room/live_chat_buffer.dart';
 import 'package:PiliPlus/pages/live_room/send_danmaku/view.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
@@ -42,7 +43,6 @@ import 'package:PiliPlus/utils/danmaku_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/extension/get_ext.dart';
 import 'package:PiliPlus/utils/extension/iterable_ext.dart';
-import 'package:PiliPlus/utils/extension/rx_ext.dart';
 import 'package:PiliPlus/utils/global_data.dart';
 import 'package:PiliPlus/utils/num_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
@@ -54,7 +54,6 @@ import 'package:PiliPlus/utils/utils.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:collection/collection.dart';
-import 'package:easy_debounce/easy_throttle.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, kReleaseMode;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
@@ -64,17 +63,12 @@ part 'package:PiliPlus/pages/live_room/controller_mixin/block.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/data.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/dm.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/dm_stream.dart';
-part 'package:PiliPlus/pages/live_room/controller_mixin/dm_trim.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/like.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/medal.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/sc.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/size.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/time.dart';
 part 'package:PiliPlus/pages/live_room/controller_mixin/trace.dart';
-
-const int _kMaxChatCount = 500;
-const int _kTrimCount = _kMaxChatCount + 50;
-const int _kSafeTrimIndex = 200;
 
 class LiveRoomController extends GetxController
     with
@@ -85,7 +79,6 @@ class LiveRoomController extends GetxController
         _LiveMedalMixin,
         _LiveBlockMixin,
         _LiveDMMixin,
-        _LiveDMTrimMixin,
         _LiveDMStreamMixin,
         _LiveSizeMixin,
         _LiveLikeMixin {
@@ -125,9 +118,16 @@ class LiveRoomController extends GetxController
 
   /// 退休小窗保活的旧直播 controller：清理定时器、弹幕流、点赞防抖与粉丝牌 controller
   void disposeAfterPip() {
+    if (_retired) return;
     isInPipMode.value = false;
     stopService();
     _stopLiveLikeTimer();
+    // didPushNext also enters PiP. A still-mounted room reuses its controllers
+    // when the covering page pops, even if another player took over the PiP.
+    if (!isClosed && onRequestInAppPip != null) return;
+    _retired = true;
+    _disposeChat();
+    _disposeSuperChat();
     danmakuController = null;
     Get.delete<FansMedalController>(tag: heroTag);
   }
@@ -135,7 +135,7 @@ class LiveRoomController extends GetxController
   @override
   void onInit() {
     super.onInit();
-    plPlayerController.onNeedsPlayerInit = () => queryLiveUrl();
+    plPlayerController.onNeedsPlayerInit = queryLiveUrl;
 
     // 从参数中提取 roomId（支持 int 或 Map 格式）
     final args = Get.arguments;
@@ -213,11 +213,13 @@ class LiveRoomController extends GetxController
           ? Pref.liveQuality
           : Pref.liveQualityCellular,
     );
+    if (isControllerClosed) return;
     final res = await LiveHttp.liveRoomInfo(
       roomId: roomId,
       qn: currentQn.value!.code,
       onlyAudio: plPlayerController.onlyPlayAudio.value,
     );
+    if (isControllerClosed) return;
     if (res case Success(:final response)) {
       if (response.liveStatus != 1) {
         if (response.liveStatus == 0 || response.liveStatus == 2) {
