@@ -33,6 +33,7 @@ import 'package:PiliPlus/plugin/pl_player/models/speed_lock_hint.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/live_progress_scheduler.dart';
 import 'package:PiliPlus/services/live_pip_overlay_service.dart';
 import 'package:PiliPlus/services/pip_overlay_service.dart';
 import 'package:PiliPlus/services/service_locator.dart';
@@ -273,7 +274,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       isNativePip.value ||
       (Platform.isAndroid && AndroidHelper.isPipMode) ||
       (PlatformUtils.isDesktop && isDesktopPip);
-  late bool isDesktopPip = false;
+  final RxBool _isDesktopPip = false.obs;
+  bool get isDesktopPip => _isDesktopPip.value;
+  set isDesktopPip(bool value) => _isDesktopPip.value = value;
   late nativeapi.Rectangle _lastWindowBounds;
   static nativeapi.Rectangle? _lastPipBounds;
 
@@ -1449,12 +1452,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   int _retryGeneration = 0;
   int _liveRetryCount = 0;
   Timer? _liveRetryTimer;
-  Timer? _liveStallTimer;
   Duration? _lastLivePosition;
-  Timer? _liveStableTimer;
-  Timer? _liveProgressGapTimer;
   Duration _liveStableAdvanceTotal = Duration.zero;
   int _liveStableAdvanceSamples = 0;
+  PlayOwner? _liveStableOwner;
+  Player? _liveProgressPlayer;
+  int _liveProgressGeneration = -1;
+  late final LiveProgressScheduler _liveProgressScheduler =
+      LiveProgressScheduler(
+        onWake: _onLiveProgressDeadline,
+        stallTimeout: _liveStallDeadline,
+        stableWindow: _liveStableWindow,
+        progressGap: _liveStableGap,
+      );
+
+  @visibleForTesting
+  int get liveProgressTimerStartCount =>
+      _liveProgressScheduler.timerStartCount;
   Object? _liveRecoveryOperation;
   Object? _liveReopenToken;
   int? _liveReopenSourceGeneration;
@@ -1483,8 +1497,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _clearLiveRecoveryOperation();
     _liveRetryTimer?.cancel();
     _liveRetryTimer = null;
-    _liveStallTimer?.cancel();
-    _liveStallTimer = null;
+    _clearLiveStallDeadline();
     _pendingLiveFaultSourceGeneration = null;
     _pendingLiveFaultRetryGeneration = null;
     if (clearLiveBudget) _resetLiveProgressBudget();
@@ -1495,12 +1508,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void _resetLiveStableWindow() {
-    _liveStableTimer?.cancel();
-    _liveStableTimer = null;
-    _liveProgressGapTimer?.cancel();
-    _liveProgressGapTimer = null;
+    _liveProgressScheduler.clearStableWindow();
     _liveStableAdvanceTotal = Duration.zero;
     _liveStableAdvanceSamples = 0;
+    _liveStableOwner = null;
   }
 
   void _resetLiveProgressBudget() {
@@ -1519,13 +1530,47 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       player.current.isNotEmpty;
 
   void _startLiveStallTimer(Player player) {
-    _liveStallTimer?.cancel();
-    final generation = _mediaGeneration;
-    _liveStallTimer = Timer(_liveStallDeadline, () {
-      _liveStallTimer = null;
-      if (!_isCurrentLive(player, generation)) return;
+    _liveProgressPlayer = player;
+    _liveProgressGeneration = _mediaGeneration;
+    _liveProgressScheduler.startStallDeadline();
+  }
+
+  void _clearLiveStallDeadline() {
+    _liveProgressScheduler.clearStallDeadline();
+    // The old Timer closure released its Player capture when canceled. Keep
+    // the same lifetime guarantee for the scheduler's identity fields.
+    _liveProgressPlayer = null;
+    _liveProgressGeneration = -1;
+  }
+
+  void _onLiveProgressDeadline(int expired) {
+    final player = _liveProgressPlayer;
+    final generation = _liveProgressGeneration;
+    if (player == null || !_isCurrentLive(player, generation)) {
+      _liveProgressPlayer = null;
+      _liveProgressGeneration = -1;
+      _lastLivePosition = null;
+      _liveProgressScheduler.clear();
+      _resetLiveStableWindow();
+      return;
+    }
+
+    if ((expired & LiveProgressScheduler.stableExpired) != 0) {
+      if (_liveStableOwner == _mediaOwner && _mediaOwner == playOwner &&
+          player.state.playing &&
+          !player.state.completed && !isBuffering.value &&
+          _liveStableAdvanceSamples >= _liveStableSamples &&
+          _liveStableAdvanceTotal >= _liveStableAdvance) {
+        _liveRetryCount = 0;
+      }
+      _resetLiveStableWindow();
+    }
+    if ((expired & LiveProgressScheduler.gapExpired) != 0) {
+      _resetLiveStableWindow();
+    }
+    if ((expired & LiveProgressScheduler.stallExpired) != 0) {
       _requestLiveFault(player);
-    });
+    }
   }
 
   void _onLivePosition(Player player, Duration position) {
@@ -1544,23 +1589,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _startLiveStallTimer(player);
         return;
       }
-      _startLiveStallTimer(player);
-      final generation = _mediaGeneration;
-      final owner = _mediaOwner;
-      _liveStableTimer ??= Timer(_liveStableWindow, () {
-        if (_isCurrentLive(player, generation) && _mediaOwner == owner &&
-            player.state.playing && !player.state.completed &&
-            !isBuffering.value &&
-            _liveStableAdvanceSamples >= _liveStableSamples &&
-            _liveStableAdvanceTotal >= _liveStableAdvance) {
-          _liveRetryCount = 0;
-        }
-        _resetLiveStableWindow();
-      });
+      _liveProgressPlayer = player;
+      _liveProgressGeneration = _mediaGeneration;
+      final expired = _liveProgressScheduler.onProgress();
+      if ((expired & LiveProgressScheduler.gapExpired) != 0) {
+        // The scheduler has already installed this position as the first
+        // sample of a fresh ten-second stability window.
+        _liveStableAdvanceTotal = Duration.zero;
+        _liveStableAdvanceSamples = 0;
+      }
+      if (_liveStableAdvanceSamples == 0) {
+        _liveStableOwner = _mediaOwner;
+      }
       _liveStableAdvanceTotal += delta;
       _liveStableAdvanceSamples++;
-      _liveProgressGapTimer?.cancel();
-      _liveProgressGapTimer = Timer(_liveStableGap, _resetLiveStableWindow);
     } else if (previous == null) {
       _startLiveStallTimer(player);
     } else if (position < previous) {
@@ -1873,16 +1915,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           if (isLive &&
               _wantsPlayback &&
               _isCurrentLive(player, _mediaGeneration)) {
-            _liveStallTimer?.cancel();
-            _liveStallTimer = null;
+            _clearLiveStallDeadline();
             _resetLiveStableWindow();
             _startLiveStallTimer(player);
             return;
           }
           playerStatus = .paused;
           if (isLive) {
-            _liveStallTimer?.cancel();
-            _liveStallTimer = null;
+            _clearLiveStallDeadline();
             _resetLiveStableWindow();
           }
           _startWakeLockTimer();

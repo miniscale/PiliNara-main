@@ -747,6 +747,50 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  playerTestWidgets(
+    'owner transfer does not reset budget from an older stable window',
+    (tester) async {
+      mockWakeLock(tester);
+      await tester.pumpWidget(
+        GetMaterialApp(
+          builder: FlutterSmartDialog.init(),
+          home: const SizedBox(),
+        ),
+      );
+      const ownerA = (tag: 'owner-a', type: null);
+      const ownerB = (tag: 'owner-b', type: null);
+      PlPlayerController.setPlayCallBack(null, playOwner: ownerA);
+      await open(1, live: true);
+      controller.liveStatusProbe = () async => 1;
+      player.failOpen = true;
+      player.errors.add(connection);
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        await tester.pump(retryDelay);
+        expect(player.opens, hasLength(attempt + 1));
+      }
+
+      // The stability window is created while owner A owns the media.
+      player.failOpen = false;
+      player.state.position = Duration.zero;
+      player.positionEvents.add(Duration.zero);
+      player.state.position = const Duration(seconds: 1);
+      player.positionEvents.add(const Duration(seconds: 1));
+
+      // Adopt the same source under owner B before the old window expires.
+      PlPlayerController.setPlayCallBack(null, playOwner: ownerB);
+      controller.adoptLiveSource(1);
+      await tester.pump(const Duration(seconds: 11));
+
+      // The old A window must not forgive B's exhausted retry budget.
+      player.failOpen = true;
+      player.errors.add(connection);
+      await tester.pump(retryDelay);
+      expect(player.opens, [false, true, true, true]);
+      unawaited(SmartDialog.dismiss(status: SmartStatus.allToast));
+      await tester.pumpAndSettle();
+    },
+  );
+
   playerTestWidgets('pause while live playback is already stopped cancels retry', (
     tester,
   ) async {

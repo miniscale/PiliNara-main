@@ -85,6 +85,35 @@ void main() {
     expect(updates, 2);
   });
 
+  test('100000 live messages preserve bounded order, IDs and disposal', () {
+    init();
+    final view = chat.items;
+    for (var i = 0; i < 100000; i++) {
+      chat.addLive(_item(i));
+      if (i % 1000 == 999) {
+        expect(identical(chat.items, view), isTrue);
+        expect(view.length, 500);
+        expect(view.first.id, i);
+        expect(view.last.id, i - 499);
+      }
+    }
+    expect(ids(), List.generate(500, (index) => 99999 - index));
+    expect(updates, 100000);
+    chat.addLive(_item(99999));
+    expect(updates, 100000);
+    chat.addLive(_item(0)); // Eviction must release the deduplication ID too.
+    expect(view.first.id, 0);
+    expect(view.last.id, 99501);
+    chat
+      ..dispose()
+      ..dispose()
+      ..addLive(_item(100000))
+      ..addHistory([_item(100001)])
+      ..removeOldest();
+    expect(view, isEmpty);
+    expect(updates, 100001);
+  });
+
   testWidgets('offscreen expiry uses the earliest deadline', (tester) async {
     final start = tester.binding.clock.now();
     init(

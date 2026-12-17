@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:collection/collection.dart';
+
 /// Keep the list being read stable while the panel is paused or detached.
 /// New messages always enter a separate bounded queue, even in PiP.
 class LiveChatBuffer<T> {
@@ -10,8 +12,10 @@ class LiveChatBuffer<T> {
   static const interval = Duration(milliseconds: 200);
   final bool Function() canPublish;
   final void Function() onPublish;
-  final _pending = ListQueue<T>();
-  final _visible = <T>[];
+  final _pending = ListQueue<T>(capacity);
+  // Indexed reads and eviction from the front are both constant time. A List
+  // would shift the retained history on every batch once it reaches capacity.
+  final _visible = QueueList<T>(capacity);
   Timer? _timer;
   bool _disposed = false;
 
@@ -32,10 +36,12 @@ class LiveChatBuffer<T> {
     _timer?.cancel();
     _timer = null;
     if (_pending.isEmpty || !canPublish()) return;
-    final overflow = _visible.length + _pending.length - capacity;
-    if (overflow > 0) _visible.removeRange(0, overflow);
-    _visible.addAll(_pending);
-    _pending.clear();
+    // Drain directly so publishing needs neither an iterator nor a second pass
+    // to clear pending references. Neither queue grows past capacity.
+    while (_pending.isNotEmpty) {
+      if (_visible.length == capacity) _visible.removeFirst();
+      _visible.addLast(_pending.removeFirst());
+    }
     onPublish();
   }
 
