@@ -126,6 +126,7 @@ class LiveRoomController extends GetxController
       plPlayerController = PlPlayerController.getInstance(isLive: true);
     }
     plPlayerController.onNeedsPlayerInit = queryLiveUrl;
+    plPlayerController.liveStatusProbe = _probeLiveStatus;
     PlPlayerController.setPlayCallBack(
       plPlayerController.play,
       playOwner: playOwner,
@@ -138,6 +139,9 @@ class LiveRoomController extends GetxController
     _stopSizeSub();
     if (plPlayerController.onNeedsPlayerInit == queryLiveUrl) {
       plPlayerController.onNeedsPlayerInit = null;
+    }
+    if (plPlayerController.liveStatusProbe == _probeLiveStatus) {
+      plPlayerController.liveStatusProbe = null;
     }
     if (PlPlayerController.playOwner == playOwner) {
       PlPlayerController.setPlayCallBack(null);
@@ -271,6 +275,19 @@ class LiveRoomController extends GetxController
   }
 
   Future<void> queryLiveUrl() => _queryLiveUrl();
+
+  Future<int?> _probeLiveStatus() async {
+    if (!ownsPlayback || !hasLiveSource) return null;
+    final sourceRoom = roomId;
+    final res = await LiveHttp.liveRoomInfo(
+      roomId: sourceRoom,
+      qn: currentQn.value?.code ?? Pref.liveQuality,
+      onlyAudio: plPlayerController.onlyPlayAudio.value,
+    );
+    if (!ownsPlayback || !hasLiveSource || roomId != sourceRoom) return null;
+    if (res case Success(:final response)) return response.liveStatus;
+    return null;
+  }
 
   Future<void> _queryLiveUrl({
     LiveQuality? quality,

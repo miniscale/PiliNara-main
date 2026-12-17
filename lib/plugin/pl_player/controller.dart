@@ -81,6 +81,7 @@ import 'package:PiliPlus/plugin/pl_player/models/playback_resume.dart';
 
 typedef PlayCallback = Future<void>? Function();
 typedef PlayerInitCallback = Future<void> Function();
+typedef LiveStatusProbe = Future<int?> Function();
 typedef PlayOwner = ({String tag, Type? type});
 
 class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
@@ -243,6 +244,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 自动恢复需要重初始化的回调（视频→playerInit，直播→queryLiveUrl）
   PlayerInitCallback? onNeedsPlayerInit;
+  /// Fresh room status used before reopening a failed live source.
+  LiveStatusProbe? liveStatusProbe;
 
   /// 镜像
   late final RxBool flipX = false.obs;
@@ -692,6 +695,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   static PlPlayerController? get instance => _instance;
 
+  @visibleForTesting
+  static void setInstanceForTesting(PlPlayerController? instance) {
+    _instance = instance;
+  }
+
   static bool instanceExists() {
     return _instance != null;
   }
@@ -724,10 +732,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool notify = true,
     bool isInterrupt = false,
   }) {
-    if (_instance?.playerStatus.isPlaying ?? false) {
-      return _instance?.pause(notify: notify, isInterrupt: isInterrupt);
-    }
-    return null;
+    return _instance?.pause(notify: notify, isInterrupt: isInterrupt);
   }
 
   static Future<void>? seekToIfExists(Duration position) {
@@ -1075,6 +1080,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     _cancelRetry();
     _liveRetryCount = 0;
+    _resetLiveProgressBudget();
     _wantsPlayback = autoplay;
     try {
       _processing = true;
@@ -1172,6 +1178,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _processing = false;
         if (current()) {
           await _updatePlaybackResume();
+          if (!_processing && isLive && _pendingLiveFaultSourceGeneration != null) {
+            final player = _videoPlayerController;
+            if (player != null) _flushPendingLiveFault(player);
+          }
         } else {
           _wantsPlayback = false;
           _cancelRetry();
@@ -1382,7 +1392,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         isLive &&
         this.roomId == roomId &&
         cid == null) {
+      final ownerChanged = _mediaOwner != owner;
       _mediaOwner = owner;
+      if (ownerChanged) {
+        _clearLiveRecoveryOperation();
+        _flushPendingLiveFault(_videoPlayerController!);
+      }
     }
   }
 
@@ -1396,8 +1411,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         (isLive && _mediaOwner != playOwner)) {
       return null;
     }
-    _cancelRetry();
-    _liveRetryCount = 0;
+    _cancelRetry(clearLiveBudget: false);
+    _resetLiveProgressBudget();
     _wantsPlayback = true;
     if (!isLive) _mediaOwner = playOwner;
     return _reopenMedia(player);
@@ -1424,22 +1439,152 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   Timer? _wakeLockTimer;
   static const _maxLiveRetries = 3;
+  static const _liveStallDeadline = Duration(seconds: 15);
+  static const _liveStableWindow = Duration(seconds: 10);
+  static const _liveStableAdvance = Duration(seconds: 3);
+  static const _liveStableGap = Duration(seconds: 2);
+  static const _liveStableSamples = 3;
   int _mediaGeneration = -1;
   PlayOwner? _mediaOwner;
   int _retryGeneration = 0;
   int _liveRetryCount = 0;
   Timer? _liveRetryTimer;
+  Timer? _liveStallTimer;
+  Duration? _lastLivePosition;
+  Timer? _liveStableTimer;
+  Timer? _liveProgressGapTimer;
+  Duration _liveStableAdvanceTotal = Duration.zero;
+  int _liveStableAdvanceSamples = 0;
+  Object? _liveRecoveryOperation;
+  Object? _liveReopenToken;
+  int? _liveReopenSourceGeneration;
+  int? _liveReopenRetryGeneration;
+  PlayOwner? _liveReopenOwner;
+  Player? _liveReopenPlayer;
+  int? _pendingLiveFaultSourceGeneration;
+  int? _pendingLiveFaultRetryGeneration;
   Timer? _videoRetryTimer;
   Timer? _videoThrottleTimer;
 
-  void _cancelRetry() {
+  void _clearLiveRecoveryOperation() {
+    // Invalidate in-flight recovery as well as its timers.  A stale native
+    // open may still complete later, but its identity checks must not block a
+    // newer source from starting its own recovery operation.
+    _liveRecoveryOperation = null;
+    _liveReopenToken = null;
+    _liveReopenSourceGeneration = null;
+    _liveReopenRetryGeneration = null;
+    _liveReopenOwner = null;
+    _liveReopenPlayer = null;
+  }
+
+  void _cancelRetry({bool clearLiveBudget = true}) {
     _retryGeneration++;
+    _clearLiveRecoveryOperation();
     _liveRetryTimer?.cancel();
     _liveRetryTimer = null;
+    _liveStallTimer?.cancel();
+    _liveStallTimer = null;
+    _pendingLiveFaultSourceGeneration = null;
+    _pendingLiveFaultRetryGeneration = null;
+    if (clearLiveBudget) _resetLiveProgressBudget();
     _videoRetryTimer?.cancel();
     _videoRetryTimer = null;
     _videoThrottleTimer?.cancel();
     _videoThrottleTimer = null;
+  }
+
+  void _resetLiveStableWindow() {
+    _liveStableTimer?.cancel();
+    _liveStableTimer = null;
+    _liveProgressGapTimer?.cancel();
+    _liveProgressGapTimer = null;
+    _liveStableAdvanceTotal = Duration.zero;
+    _liveStableAdvanceSamples = 0;
+  }
+
+  void _resetLiveProgressBudget() {
+    _lastLivePosition = null;
+    _resetLiveStableWindow();
+  }
+
+  bool _isCurrentLive(Player player, int generation) =>
+      isLive &&
+      _mediaGeneration == _sourceGeneration &&
+      _mediaGeneration == generation &&
+      _mediaOwner == playOwner &&
+      _playerCount > 0 &&
+      _wantsPlayback &&
+      identical(_videoPlayerController, player) &&
+      player.current.isNotEmpty;
+
+  void _startLiveStallTimer(Player player) {
+    _liveStallTimer?.cancel();
+    final generation = _mediaGeneration;
+    _liveStallTimer = Timer(_liveStallDeadline, () {
+      _liveStallTimer = null;
+      if (!_isCurrentLive(player, generation)) return;
+      _requestLiveFault(player);
+    });
+  }
+
+  void _onLivePosition(Player player, Duration position) {
+    if (!_isCurrentLive(player, _mediaGeneration) ||
+        !player.state.playing || player.state.completed ||
+        isBuffering.value) {
+      _resetLiveStableWindow();
+      return;
+    }
+    final previous = _lastLivePosition;
+    if (previous != null && position > previous) {
+      final delta = position - previous;
+      if (delta > _liveStableGap) {
+        _resetLiveStableWindow();
+        _lastLivePosition = position;
+        _startLiveStallTimer(player);
+        return;
+      }
+      _startLiveStallTimer(player);
+      final generation = _mediaGeneration;
+      final owner = _mediaOwner;
+      _liveStableTimer ??= Timer(_liveStableWindow, () {
+        if (_isCurrentLive(player, generation) && _mediaOwner == owner &&
+            player.state.playing && !player.state.completed &&
+            !isBuffering.value &&
+            _liveStableAdvanceSamples >= _liveStableSamples &&
+            _liveStableAdvanceTotal >= _liveStableAdvance) {
+          _liveRetryCount = 0;
+        }
+        _resetLiveStableWindow();
+      });
+      _liveStableAdvanceTotal += delta;
+      _liveStableAdvanceSamples++;
+      _liveProgressGapTimer?.cancel();
+      _liveProgressGapTimer = Timer(_liveStableGap, _resetLiveStableWindow);
+    } else if (previous == null) {
+      _startLiveStallTimer(player);
+    } else if (position < previous) {
+      _resetLiveStableWindow();
+    }
+    _lastLivePosition = position;
+  }
+
+  void _onLivePlaying(Player player) {
+    if (!_isCurrentLive(player, _mediaGeneration)) return;
+    final isReopenPlaying = _liveReopenToken != null &&
+        _liveReopenSourceGeneration == _sourceGeneration &&
+        _liveReopenRetryGeneration == _retryGeneration &&
+        identical(_liveReopenPlayer, player) &&
+        _liveReopenOwner == _mediaOwner &&
+        _liveReopenOwner == playOwner;
+    if (!isReopenPlaying) {
+      // A fresh playing event outside our own reopen means the stream recovered
+      // while probing. Invalidate that stale probe without forgiving its budget.
+      _cancelRetry(clearLiveBudget: false);
+    }
+    _resetLiveStableWindow();
+    _lastLivePosition = player.state.position;
+    _startLiveStallTimer(player);
   }
 
   static bool _isConnectionError(String event) =>
@@ -1458,6 +1603,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       player.current.isNotEmpty;
 
   void _scheduleLiveRetry(Player player) {
+    if (!_canRetry(player, _retryGeneration)) return;
+    _resetLiveStableWindow();
+    if (_processing || _liveRecoveryOperation != null) {
+      _pendingLiveFaultSourceGeneration = _sourceGeneration;
+      _pendingLiveFaultRetryGeneration = _retryGeneration;
+      return;
+    }
     if (_liveRetryTimer != null || _liveRetryCount > _maxLiveRetries) return;
     if (_liveRetryCount == _maxLiveRetries) {
       // Report exhaustion once, even if the backend emits several errors.
@@ -1468,10 +1620,117 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final generation = _retryGeneration;
     _liveRetryTimer = Timer(const Duration(seconds: 3), () {
       _liveRetryTimer = null;
-      if (!isLive || !_canRetry(player, generation)) return;
+      if (!_isCurrentLive(player, _mediaGeneration) ||
+          generation != _retryGeneration ||
+          !_canRetry(player, generation)) return;
       _liveRetryCount++;
-      unawaited(_reopenMedia(player));
+      unawaited(_probeAndRetryLive(player, generation));
     });
+  }
+
+  void _requestLiveFault(Player player) => _scheduleLiveRetry(player);
+
+  void _flushPendingLiveFault(Player player) {
+    final sourceGeneration = _pendingLiveFaultSourceGeneration;
+    final retryGeneration = _pendingLiveFaultRetryGeneration;
+    _pendingLiveFaultSourceGeneration = null;
+    _pendingLiveFaultRetryGeneration = null;
+    if (sourceGeneration == _sourceGeneration &&
+        retryGeneration == _retryGeneration &&
+        sourceGeneration != null &&
+        _isCurrentLive(player, sourceGeneration)) {
+      _scheduleLiveRetry(player);
+    }
+  }
+
+  Future<void> _probeAndRetryLive(Player player, int generation) async {
+    if (!_isCurrentLive(player, _mediaGeneration) ||
+        generation != _retryGeneration) return;
+    final sourceGeneration = _sourceGeneration;
+    final owner = _mediaOwner;
+    final operation = _liveRecoveryOperation = Object();
+    bool retry = false;
+    try {
+      int? liveStatus;
+      try {
+        liveStatus = await liveStatusProbe?.call().timeout(
+          const Duration(seconds: 5),
+          onTimeout: () => null,
+        );
+      } catch (error) {
+        if (kDebugMode) debugPrint('Live status probe failed: $error');
+      }
+      // Recheck ownership and intent after the network await. Missing or
+      // failed probes are unknown, never evidence that the room is live.
+      if (!_isCurrentLive(player, sourceGeneration) ||
+          _mediaOwner != owner ||
+          generation != _retryGeneration) {
+        return;
+      }
+      if (liveStatus == 0 || liveStatus == 2) {
+        _wantsPlayback = false;
+        _cancelRetry(clearLiveBudget: false);
+        if (identical(_videoPlayerController, player) &&
+            player.state.playing) {
+          await player.pause();
+        }
+        if (sourceGeneration == _sourceGeneration &&
+            identical(_videoPlayerController, player) &&
+            _mediaOwner == owner &&
+            owner == playOwner &&
+            !_wantsPlayback) {
+          playerStatus = .paused;
+          audioSessionHandler?.setActive(false);
+        }
+        return;
+      }
+      if (liveStatus == 1) {
+        final reopenToken = _liveReopenToken = Object();
+        _liveReopenSourceGeneration = sourceGeneration;
+        _liveReopenRetryGeneration = generation;
+        _liveReopenOwner = owner;
+        _liveReopenPlayer = player;
+        try {
+          retry = !await _reopenMedia(player);
+        } finally {
+          if (identical(_liveReopenToken, reopenToken)) {
+            _liveReopenToken = null;
+            _liveReopenSourceGeneration = null;
+            _liveReopenRetryGeneration = null;
+            _liveReopenOwner = null;
+            _liveReopenPlayer = null;
+          }
+        }
+        return;
+      }
+      // Unknown status consumes the bounded attempt and is retried later; do
+      // not reuse cached liveStatus or reopen based on stale information.
+      retry = true;
+    } finally {
+      if (identical(_liveRecoveryOperation, operation)) {
+        _liveRecoveryOperation = null;
+        final pendingSourceGeneration = _pendingLiveFaultSourceGeneration;
+        final pendingRetryGeneration = _pendingLiveFaultRetryGeneration;
+        final pendingPlayer = _videoPlayerController;
+        final pendingIsCurrent = pendingPlayer != null &&
+            pendingSourceGeneration != null &&
+            pendingRetryGeneration == _retryGeneration &&
+            pendingSourceGeneration == _sourceGeneration &&
+            _isCurrentLive(pendingPlayer, pendingSourceGeneration);
+        final retryIsCurrent = retry &&
+            generation == _retryGeneration &&
+            sourceGeneration == _sourceGeneration &&
+            _isCurrentLive(player, sourceGeneration) &&
+            _mediaOwner == owner;
+        // Atomically consume the pending marker after checking its token. A
+        // newer valid fault is handed off below; an obsolete one is dropped.
+        _pendingLiveFaultSourceGeneration = null;
+        _pendingLiveFaultRetryGeneration = null;
+        if (pendingIsCurrent || retryIsCurrent) {
+          _scheduleLiveRetry(pendingIsCurrent ? pendingPlayer! : player);
+        }
+      }
+    }
   }
 
   void _scheduleVideoRetry(Player player) {
@@ -1501,9 +1760,27 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     });
   }
 
-  Future<void> _reopenMedia(Player player) async {
+  Future<bool> _reopenMedia(Player player) async {
     final generation = _retryGeneration;
+    final sourceGeneration = _sourceGeneration;
+    final owner = _mediaOwner;
     final live = isLive;
+    Future<void> compensatePausedReopen() async {
+      if (live && isLive &&
+          sourceGeneration == _sourceGeneration &&
+          _mediaGeneration == sourceGeneration &&
+          identical(_videoPlayerController, player) &&
+          _mediaOwner == owner &&
+          owner == playOwner &&
+          !_wantsPlayback &&
+          player.state.playing) {
+        try {
+          await player.pause();
+        } catch (error) {
+          if (kDebugMode) debugPrint('Paused reopen compensation failed: $error');
+        }
+      }
+    }
     try {
       var media = player.current.last;
       if (!live) {
@@ -1512,14 +1789,24 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         );
       }
       await player.open(media, play: true);
+      if (live &&
+          (!_isCurrentLive(player, sourceGeneration) || _mediaOwner != owner ||
+              generation != _retryGeneration)) {
+        await compensatePausedReopen();
+        return false;
+      }
+      if (live) _startLiveStallTimer(player);
+      return true;
     } catch (error) {
-      if (live != isLive || !_canRetry(player, generation)) return;
+      await compensatePausedReopen();
+      if (live != isLive || !_canRetry(player, generation)) return false;
       if (kDebugMode) debugPrint('Reopen media failed: $error');
       if (live) {
         _scheduleLiveRetry(player);
       } else {
         SmartDialog.showToast('视频链接打开失败，请稍后重试');
       }
+      return false;
     }
   }
 
@@ -1567,6 +1854,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             return;
           }
           playerStatus = .playing;
+          if (isLive) {
+            _onLivePlaying(player);
+          }
           _stopWakeLockTimer();
           _updatePlaybackState();
           WakelockPlus.enable();
@@ -1580,7 +1870,21 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             }
           }
         } else {
+          if (isLive &&
+              _wantsPlayback &&
+              _isCurrentLive(player, _mediaGeneration)) {
+            _liveStallTimer?.cancel();
+            _liveStallTimer = null;
+            _resetLiveStableWindow();
+            _startLiveStallTimer(player);
+            return;
+          }
           playerStatus = .paused;
+          if (isLive) {
+            _liveStallTimer?.cancel();
+            _liveStallTimer = null;
+            _resetLiveStableWindow();
+          }
           _startWakeLockTimer();
           _disableAutoEnterPip();
           _updateIOSPip();
@@ -1599,6 +1903,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ///completed
       stream.completed.listen((bool completed) {
         if (completed) {
+          if (isLive &&
+              _wantsPlayback &&
+              _isCurrentLive(player, _mediaGeneration)) {
+            _requestLiveFault(player);
+            return;
+          }
           playerStatus = .completed;
           _startWakeLockTimer();
 
@@ -1612,6 +1922,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
+        if (isLive) _onLivePosition(player, position);
         final posInSeconds = position.inSeconds;
 
         unawaited(_updatePlaybackResume());
@@ -1638,6 +1949,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }),
       stream.buffering.listen((bool buffering) {
         isBuffering.value = buffering;
+        if (isLive && buffering) _resetLiveStableWindow();
         if (!playerStatus.isCompleted) {
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1669,7 +1981,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
           return;
         }
-        if (isLive) return;
+        if (isLive) {
+          _resetLiveStableWindow();
+          if (_canRetry(player, _retryGeneration)) _requestLiveFault(player);
+          return;
+        }
         if (event.startsWith('Could not open codec')) {
           SmartDialog.showToast('无法加载解码器, $event，可能会切换至软解');
         } else if (!onlyPlayAudio.value) {
@@ -1833,6 +2149,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_mediaOwner != playOwner) return;
     audioSessionHandler?.setActive(true);
     playerStatus = PlayerStatus.playing;
+    if (isLive) _startLiveStallTimer(player);
   }
 
   /// 播放视频
@@ -1870,13 +2187,47 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
     _wantsPlayback = false;
     _cancelRetry();
-    await _pausePlayer(isInterrupt: isInterrupt);
+    final owner = _mediaOwner;
+    final player = _videoPlayerController;
+    if (player == null) return;
+    final generation = _sourceGeneration;
+    final sourceIsCurrent =
+        _playerCount > 0 &&
+        identical(player, _videoPlayerController) &&
+        _mediaGeneration == generation &&
+        (!isLive || (owner == _mediaOwner && owner == playOwner));
+    if (!sourceIsCurrent) return;
+    if (!player.state.playing) {
+      playerStatus = .paused;
+      if (!isInterrupt) audioSessionHandler?.setActive(false);
+      return;
+    }
+    await _pausePlayer(
+      isInterrupt: isInterrupt,
+      shouldCommit: () => !isLive ||
+          (owner == _mediaOwner && owner == playOwner &&
+              generation == _sourceGeneration),
+    );
+    // An open already in flight may have resumed the native player after the
+    // pause request. Compensate only while this source still owns it.
+    if (generation == _sourceGeneration &&
+        _wantsPlayback == false &&
+        identical(player, _videoPlayerController) &&
+        (!isLive || (owner == _mediaOwner && owner == playOwner)) &&
+        player.state.playing) {
+      await player.pause();
+    }
   }
 
-  Future<void> _pausePlayer({bool isInterrupt = false}) async {
+  Future<void> _pausePlayer({
+    bool isInterrupt = false,
+    bool Function()? shouldCommit,
+  }) async {
     final generation = _sourceGeneration;
     await _videoPlayerController?.pause();
-    if (generation != _sourceGeneration) return;
+    if (generation != _sourceGeneration || shouldCommit?.call() == false) {
+      return;
+    }
     playerStatus = .paused;
 
     // 主动暂停时让出音频焦点

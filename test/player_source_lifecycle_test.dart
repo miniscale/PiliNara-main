@@ -36,20 +36,25 @@ class _Player extends Fake implements NativePlayer {
   @override
   final current = <Media>[];
   final errors = StreamController<String>.broadcast(sync: true);
+  final playingEvents = StreamController<bool>.broadcast(sync: true);
+  final completedEvents = StreamController<bool>.broadcast(sync: true);
+  final positionEvents = StreamController<Duration>.broadcast(sync: true);
+  final bufferingEvents = StreamController<bool>.broadcast(sync: true);
   final opens = <bool>[];
   int plays = 0;
   bool failOpen = false;
+  bool emitPlayingOnOpen = false;
   Completer<void>? openGate;
   Completer<void>? playGate;
 
   @override
   late final stream = PlayerStream(
     const Stream.empty(),
+    playingEvents.stream,
+    completedEvents.stream,
+    positionEvents.stream,
     const Stream.empty(),
-    const Stream.empty(),
-    const Stream.empty(),
-    const Stream.empty(),
-    const Stream.empty(),
+    bufferingEvents.stream,
     const Stream.empty(),
     const Stream.empty(),
     const Stream.empty(),
@@ -71,8 +76,10 @@ class _Player extends Fake implements NativePlayer {
     current
       ..clear()
       ..add(playable as Media);
-    state.playing = play;
     await openGate?.future;
+    state.playing = play;
+    state.completed = false;
+    if (emitPlayingOnOpen) playingEvents.add(play);
     if (failOpen) throw StateError('open failed');
   }
 
@@ -100,6 +107,7 @@ void main() {
   late _Player player;
   late _Focus focus;
   late PlPlayerController controller;
+  var controllerInitialized = false;
 
   setUpAll(() async {
     // Widget tests use a fake clock. Keep preference writes in the same zone.
@@ -112,11 +120,18 @@ void main() {
   setUp(() {
     player = _Player();
     focus = _Focus();
+    controllerInitialized = false;
     audioSessionHandler = focus;
   });
   tearDown(() async {
+    if (controllerInitialized) await controller.pause();
+    PlPlayerController.setInstanceForTesting(null);
     audioSessionHandler = null;
     PlPlayerController.setPlayCallBack(null);
+    await player.playingEvents.close();
+    await player.completedEvents.close();
+    await player.positionEvents.close();
+    await player.bufferingEvents.close();
     if (!player.errors.isClosed) await player.errors.close();
   });
   tearDownAll(Hive.close);
@@ -127,9 +142,10 @@ void main() {
     bool autoplay = true,
     bool Function()? current,
     VoidCallback? onInit,
-  }) {
+  }) async {
     controller = player.controller;
-    return controller.setDataSource(
+    controllerInitialized = true;
+    await controller.setDataSource(
       NetworkSource(videoSource: 'test://video/$id', audioSource: null),
       roomId: live ? id : null,
       isLive: live,
@@ -137,6 +153,32 @@ void main() {
       isSourceCurrent: current,
       onInit: onInit,
     );
+    final openedController = controller;
+    addTearDown(openedController.pause);
+  }
+
+  void playerTestWidgets(
+    String description,
+    Future<void> Function(WidgetTester tester) body,
+  ) {
+    testWidgets(description, (tester) async {
+      try {
+        await body(tester);
+      } finally {
+        if (controllerInitialized) await controller.pause();
+      }
+    });
+  }
+
+  void mockWakeLock(WidgetTester tester) {
+    const channel =
+        'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
+    final messenger = tester.binding.defaultBinaryMessenger
+      ..setMockMessageHandler(
+        channel,
+        (_) async => const StandardMessageCodec().encodeMessage([null]),
+      );
+    addTearDown(() => messenger.setMockMessageHandler(channel, null));
   }
 
   test('null or failed player never signals success or takes focus', () async {
@@ -153,7 +195,7 @@ void main() {
     expect(focus.requests, isEmpty);
   });
 
-  testWidgets('cancellation during open cannot commit or autoplay', (
+  playerTestWidgets('cancellation during open cannot commit or autoplay', (
     tester,
   ) async {
     var current = true;
@@ -177,7 +219,7 @@ void main() {
     expect(focus.requests, isEmpty);
   });
 
-  testWidgets('late open failure cannot clear newer processing or success', (
+  playerTestWidgets('late open failure cannot clear newer processing or success', (
     tester,
   ) async {
     final initialized = <int>[];
@@ -201,7 +243,7 @@ void main() {
     expect(focus.requests, [true]);
   });
 
-  testWidgets('room losing ownership during autoplay releases its player', (
+  playerTestWidgets('room losing ownership during autoplay releases its player', (
     tester,
   ) async {
     final gate = player.playGate = Completer<void>();
@@ -224,7 +266,7 @@ void main() {
     expect(focus.requests, isNot(contains(true)));
   });
 
-  testWidgets('late play cannot reactivate a paused replacement', (
+  playerTestWidgets('late play cannot reactivate a paused replacement', (
     tester,
   ) async {
     final gate = player.playGate = Completer<void>();
@@ -242,7 +284,7 @@ void main() {
     expect(focus.requests, isNot(contains(true)));
   });
 
-  testWidgets('video retry cancels on switch, pause and loss of owner', (
+  playerTestWidgets('video retry cancels on switch, pause and loss of owner', (
     tester,
   ) async {
     await open(1);
@@ -267,7 +309,7 @@ void main() {
     expect(player.opens, [false, false]);
   });
 
-  testWidgets('video retry keeps zero-buffer check and source-local throttle', (
+  playerTestWidgets('video retry keeps zero-buffer check and source-local throttle', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -295,7 +337,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('live retry merges errors and caps asynchronous open failures', (
+  playerTestWidgets('live retry merges errors and caps asynchronous open failures', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -305,6 +347,7 @@ void main() {
       ),
     );
     await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
     player.failOpen = true;
     player.errors
       ..add(connection)
@@ -327,10 +370,11 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('a popped live room keeps retries while in PiP', (tester) async {
+  playerTestWidgets('a popped live room keeps retries while in PiP', (tester) async {
     const owner = (tag: 'pip', type: null);
     PlPlayerController.setPlayCallBack(null, playOwner: owner);
     await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
     controller.onPopInvokedWithResult(
       true,
       null,
@@ -345,7 +389,7 @@ void main() {
     expect(PlPlayerController.playOwner, isNull);
   });
 
-  testWidgets('only the loaded room can adopt PiP retries across page tags', (
+  playerTestWidgets('only the loaded room can adopt PiP retries across page tags', (
     tester,
   ) async {
     PlPlayerController.setPlayCallBack(
@@ -353,6 +397,7 @@ void main() {
       playOwner: (tag: 'pip', type: null),
     );
     await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
     player.errors.add(connection);
     PlPlayerController.setPlayCallBack(
       null,
@@ -367,7 +412,7 @@ void main() {
     expect(player.opens, [false, true]);
   });
 
-  testWidgets('dispose cancels the pending live retry', (tester) async {
+  playerTestWidgets('dispose cancels the pending live retry', (tester) async {
     const channel =
         'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
     final messenger = tester.binding.defaultBinaryMessenger
@@ -383,6 +428,427 @@ void main() {
     expect(player.errors.hasListener, isFalse);
     expect(player.errors.isClosed, isTrue);
     expect(player.opens, [false]);
+  });
+
+  playerTestWidgets('live false playing gets a cancellable stall grace period', (
+    tester,
+  ) async {
+    mockWakeLock(tester);
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    player.state.playing = false;
+    player.playingEvents.add(false);
+    await tester.pump(const Duration(seconds: 15));
+    player.state.playing = true;
+    player.playingEvents.add(true);
+    await tester.pump(retryDelay);
+    expect(player.opens, [false]);
+  });
+
+  playerTestWidgets('natural recovery invalidates an in-flight live status probe', (
+    tester,
+  ) async {
+    mockWakeLock(tester);
+    await open(1, live: true);
+    final probe = Completer<int?>();
+    var probeCalls = 0;
+    controller.liveStatusProbe = () {
+      probeCalls++;
+      return probe.future;
+    };
+    player.state.playing = false;
+    player.playingEvents.add(false);
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pump(retryDelay);
+    expect(probeCalls, 1);
+
+    player.state.playing = true;
+    player.playingEvents.add(true);
+    probe.complete(1);
+    await tester.pump();
+    await tester.pump(retryDelay);
+
+    expect(player.opens, [false]);
+    expect(player.state.playing, isTrue);
+    expect(probeCalls, 1);
+  });
+
+  playerTestWidgets('live completion alone uses a fresh successful status probe', (
+    tester,
+  ) async {
+    mockWakeLock(tester);
+    await tester.pumpWidget(
+      GetMaterialApp(
+        builder: FlutterSmartDialog.init(),
+        home: const SizedBox(),
+      ),
+    );
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    player.emitPlayingOnOpen = true;
+    player.state.completed = true;
+    player.completedEvents.add(true);
+
+    await tester.pump(retryDelay);
+
+    expect(player.opens, [false, true]);
+    expect(controller.playerStatus.isPlaying, isTrue);
+    unawaited(SmartDialog.dismiss(status: SmartStatus.allToast));
+    await tester.pumpAndSettle();
+  });
+
+  for (final status in [0, 2]) {
+    playerTestWidgets('live status $status does not reopen the source', (
+      tester,
+    ) async {
+      await open(1, live: true);
+      controller.liveStatusProbe = () async => status;
+      player.errors.add(connection);
+
+      await tester.pump(retryDelay);
+
+      expect(player.opens, [false]);
+      expect(controller.playerStatus.isPaused, isTrue);
+    });
+  }
+
+  for (final failedProbe in [false, true]) {
+    playerTestWidgets(
+      failedProbe
+          ? 'failed live probes exhaust the retry bound without reopening'
+          : 'unknown live probes exhaust the retry bound without reopening',
+      (tester) async {
+        mockWakeLock(tester);
+        await tester.pumpWidget(
+          GetMaterialApp(
+            builder: FlutterSmartDialog.init(),
+            home: const SizedBox(),
+          ),
+        );
+        await open(1, live: true);
+        var probeCalls = 0;
+        controller.liveStatusProbe = () {
+          probeCalls++;
+          if (failedProbe) return Future.error(StateError('probe failed'));
+          return Future.value(null);
+        };
+        player.errors.add(connection);
+
+        for (var attempt = 1; attempt <= 3; attempt++) {
+          await tester.pump(retryDelay);
+          await tester.pump();
+        }
+
+        expect(probeCalls, 3);
+        expect(player.opens, [false]);
+        unawaited(SmartDialog.dismiss(status: SmartStatus.allToast));
+        await tester.pumpAndSettle();
+      },
+    );
+  }
+
+  playerTestWidgets('timed out live probe retries before reopening', (
+    tester,
+  ) async {
+    await open(1, live: true);
+    final firstProbe = Completer<int?>();
+    var probeCalls = 0;
+    controller.liveStatusProbe = () {
+      probeCalls++;
+      return probeCalls == 1 ? firstProbe.future : Future.value(1);
+    };
+    player.errors.add(connection);
+
+    await tester.pump(retryDelay);
+    expect(probeCalls, 1);
+    expect(player.opens, [false]);
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+    expect(probeCalls, 1);
+    expect(player.opens, [false]);
+
+    await tester.pump(retryDelay);
+    await tester.pump();
+    expect(probeCalls, 2);
+    expect(player.opens, [false, true]);
+  });
+
+  for (final invalidation in ['source', 'owner', 'dispose']) {
+    playerTestWidgets('pending live probe is invalidated by $invalidation', (
+      tester,
+    ) async {
+      await open(1, live: true);
+      final probe = Completer<int?>();
+      controller.liveStatusProbe = () => probe.future;
+      player.errors.add(connection);
+      await tester.pump(retryDelay);
+
+      if (invalidation == 'source') {
+        await open(2, live: true);
+      } else if (invalidation == 'owner') {
+        PlPlayerController.setPlayCallBack(
+          null,
+          playOwner: (tag: 'replacement', type: null),
+        );
+      } else {
+        controller.dispose();
+      }
+      probe.complete(1);
+      await tester.pump();
+      await tester.pump(retryDelay);
+
+      expect(player.opens, invalidation == 'source' ? [false, false] : [false]);
+    });
+  }
+
+  playerTestWidgets('retry open playing events preserve the bounded retry budget', (
+    tester,
+  ) async {
+    mockWakeLock(tester);
+    await tester.pumpWidget(
+      GetMaterialApp(
+        builder: FlutterSmartDialog.init(),
+        home: const SizedBox(),
+      ),
+    );
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    player
+      ..emitPlayingOnOpen = true
+      ..failOpen = true;
+    player.errors.add(connection);
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      await tester.pump(retryDelay);
+      expect(player.opens, hasLength(attempt + 1));
+    }
+    player.errors.add(connection);
+    await tester.pump(const Duration(seconds: 12));
+    expect(player.opens, [false, true, true, true]);
+    unawaited(SmartDialog.dismiss(status: SmartStatus.allToast));
+    await tester.pumpAndSettle();
+  });
+
+  playerTestWidgets('fault arriving during status probe is retried once later', (
+    tester,
+  ) async {
+    await open(1, live: true);
+    final probe = Completer<int?>();
+    var probeCalls = 0;
+    controller.liveStatusProbe = () {
+      probeCalls++;
+      return probeCalls == 1 ? probe.future : Future.value(0);
+    };
+    player.errors.add(connection);
+    await tester.pump(retryDelay);
+    expect(probeCalls, 1);
+    player.state.completed = true;
+    player.completedEvents.add(true);
+    probe.complete(1);
+    await tester.pump();
+    expect(player.opens, [false, true]);
+    await tester.pump(retryDelay);
+    await tester.pump();
+    expect(probeCalls, 2);
+    expect(player.opens, [false, true]);
+    expect(controller.playerStatus.isPaused, isTrue);
+  });
+
+  playerTestWidgets('duplicate live positions do not keep extending stall deadline', (
+    tester,
+  ) async {
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    player.state.position = const Duration(seconds: 7);
+    player.positionEvents.add(const Duration(seconds: 7));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(seconds: 1));
+      player.positionEvents.add(const Duration(seconds: 7));
+    }
+    await tester.pump(const Duration(seconds: 5));
+    expect(player.opens, [false, true]);
+  });
+
+  playerTestWidgets('large live position jump does not establish stability', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      GetMaterialApp(
+        builder: FlutterSmartDialog.init(),
+        home: const SizedBox(),
+      ),
+    );
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    player.failOpen = true;
+    player.errors.add(connection);
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      await tester.pump(retryDelay);
+      expect(player.opens, hasLength(attempt + 1));
+    }
+    player.failOpen = false;
+    player.state.position = Duration.zero;
+    player.positionEvents.add(Duration.zero);
+    player.state.position = const Duration(seconds: 100);
+    player.positionEvents.add(const Duration(seconds: 100));
+    await tester.pump(const Duration(seconds: 11));
+    player.errors.add(connection);
+    await tester.pump(retryDelay);
+    expect(player.opens, [false, true, true, true]);
+    unawaited(SmartDialog.dismiss(status: SmartStatus.allToast));
+    await tester.pumpAndSettle();
+  });
+
+  playerTestWidgets('stable live playback restores an exhausted retry budget', (
+    tester,
+  ) async {
+    mockWakeLock(tester);
+    await tester.pumpWidget(
+      GetMaterialApp(
+        builder: FlutterSmartDialog.init(),
+        home: const SizedBox(),
+      ),
+    );
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    player.failOpen = true;
+    player.errors.add(connection);
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      await tester.pump(retryDelay);
+      expect(player.opens, hasLength(attempt + 1));
+    }
+
+    player.failOpen = false;
+    player.state.position = Duration.zero;
+    player.positionEvents.add(Duration.zero);
+    player.state.position = const Duration(seconds: 1);
+    player.positionEvents.add(const Duration(seconds: 1));
+    for (var position = 2; position <= 10; position++) {
+      await tester.pump(const Duration(seconds: 1));
+      final nextPosition = Duration(seconds: position);
+      player.state.position = nextPosition;
+      player.positionEvents.add(nextPosition);
+    }
+    await tester.pump(const Duration(milliseconds: 900));
+    player.state.position = const Duration(seconds: 11);
+    player.positionEvents.add(const Duration(seconds: 11));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    player.failOpen = true;
+    player.errors.add(connection);
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      await tester.pump(retryDelay);
+      expect(player.opens, hasLength(attempt + 4));
+    }
+    player.errors.add(connection);
+    await tester.pump(retryDelay);
+    expect(player.opens, [false, true, true, true, true, true, true]);
+    unawaited(SmartDialog.dismiss(status: SmartStatus.allToast));
+    await tester.pumpAndSettle();
+  });
+
+  playerTestWidgets('pause while live playback is already stopped cancels retry', (
+    tester,
+  ) async {
+    await open(1, live: true);
+    PlPlayerController.setInstanceForTesting(controller);
+    player.errors.add(connection);
+    player.state.playing = false;
+    player.playingEvents.add(false);
+
+    await PlPlayerController.pauseIfExists();
+    await tester.pump(retryDelay);
+
+    expect(player.opens, [false]);
+    expect(controller.playerStatus.isPaused, isTrue);
+    expect(focus.requests, [true, false]);
+  });
+
+  playerTestWidgets('interrupt pause while stopped keeps focus and cancels retry', (
+    tester,
+  ) async {
+    await open(1, live: true);
+    player.errors.add(connection);
+    player.state.playing = false;
+    player.playingEvents.add(false);
+
+    await controller.pause(isInterrupt: true);
+    await tester.pump(const Duration(seconds: 20));
+
+    expect(player.opens, [false]);
+    expect(controller.playerStatus.isPaused, isTrue);
+    expect(focus.requests, [true]);
+  });
+
+  playerTestWidgets('late live retry open cannot resume after pause', (tester) async {
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    final gate = player.openGate = Completer<void>();
+    player.errors.add(connection);
+    await tester.pump(retryDelay);
+    expect(player.opens, [false, true]);
+
+    await controller.pause();
+    gate.complete();
+    await tester.pump();
+
+    expect(player.state.playing, isFalse);
+    expect(controller.playerStatus.isPaused, isTrue);
+    expect(player.plays, 1);
+  });
+
+  playerTestWidgets('late live retry open failure cannot resume after pause', (
+    tester,
+  ) async {
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    final gate = player.openGate = Completer<void>();
+    player.failOpen = true;
+    player.errors.add(connection);
+    await tester.pump(retryDelay);
+    expect(player.opens, [false, true]);
+
+    await controller.pause();
+    gate.complete();
+    await tester.pump();
+
+    expect(player.state.playing, isFalse);
+    expect(controller.playerStatus.isPaused, isTrue);
+    expect(player.plays, 1);
+  });
+
+  playerTestWidgets('a late retry open cannot block a newer live source', (
+    tester,
+  ) async {
+    await open(1, live: true);
+    controller.liveStatusProbe = () async => 1;
+    final firstGate = player.openGate = Completer<void>();
+    player.errors.add(connection);
+    await tester.pump(retryDelay);
+    expect(player.opens, [false, true]);
+
+    // The old native open remains pending, while the replacement source uses
+    // an independent open path and recovery operation.
+    player.openGate = null;
+    await open(2, live: true);
+    expect(player.opens, [false, true, false]);
+
+    final secondGate = player.openGate = Completer<void>();
+    player.errors.add(connection);
+    await tester.pump(retryDelay);
+    expect(player.opens, [false, true, false, true]);
+    // A second fault while B's open is pending is retained for handoff.
+    player.errors.add(connection);
+
+    // A's late completion must not clear B's still-pending recovery slot.
+    firstGate.complete();
+    await tester.pump();
+    expect(player.opens, [false, true, false, true]);
+
+    secondGate.complete();
+    await tester.pump();
+    await tester.pump(retryDelay);
+    expect(player.opens, [false, true, false, true, true]);
   });
 
   test(
